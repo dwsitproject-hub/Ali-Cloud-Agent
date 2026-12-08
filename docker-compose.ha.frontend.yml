@@ -1,0 +1,67 @@
+# Cloud Agent Monitoring — FRONTEND NODE, high-availability shape.
+#
+# Run this on EACH frontend server (FE Zone A Test 172.28.85.50, FE Zone B
+# 172.28.96.50; production ECS-App 172.28.80.50 and ZoneB-ECS-App 172.28.96.50).
+# Both go into the ALB's frontend server group; the ALB health-checks
+# HEAD /health on each.
+#
+#   cp deploy/env.fe.example /opt/cam-pilot/.env
+#   docker compose --project-directory /opt/cam-pilot \
+#     -f docker-compose.ha.frontend.yml up -d --build
+#
+# The frontend is the only thing users reach, and it is what forwards /api to
+# the backends — through the ALB's INTERNAL listener, never to a backend IP and
+# never to a public address. BACKEND_SERVERS is that listener's Zone A and
+# Zone B addresses, so a frontend keeps working when either zone is gone.
+#
+# The frontend holds no state, so both nodes run the identical image and nothing
+# has to be shared between them.
+services:
+  fe:
+    build: ./Frontend
+    image: cloud-agent-frontend:latest
+    restart: unless-stopped
+    environment:
+      # Browser-facing API base (the site's own origin — the browser never
+      # addresses a backend).
+      API_BASE: ${API_BASE:?set API_BASE to the site's public origin}
+      # The ALB internal listener in BOTH zones, "host:port,host:port".
+      # ALB-Local: Zone A 172.28.92.68, Zone B 172.28.103.207, on the internal
+      # listener port Infra reserved for this app. nginx retries the other one
+      # on a refused connection, a timeout or a 5xx.
+      #
+      # Before that listener exists (runbook phase 6, step 1) you may point this
+      # straight at the backends — 172.28.85.51:13011,172.28.96.51:13011 — and
+      # switch to the ALB addresses once phase 7 is done.
+      BACKEND_SERVERS: ${BACKEND_SERVERS:?set BACKEND_SERVERS to the ALB internal listener addresses, e.g. 172.28.92.68:13010,172.28.103.207:13010}
+      # Idle upstream connections must be dropped before the ALB drops them
+      # (its idle timeout is 75 s). A POST sent down a connection the ALB has
+      # already closed is not retried, and lands as an occasional failed save.
+      BACKEND_KEEPALIVE_TIMEOUT: ${BACKEND_KEEPALIVE_TIMEOUT:-10s}
+      # Whose X-Forwarded-For to believe, so the access log shows the real
+      # client and not the ALB. The ALB's own addresses sit in the two vSwitch
+      # ranges; narrow this to the ALB if Infra gives you its addresses.
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-172.28.80.0/20,172.28.96.0/20}
+    ports:
+      # This server's OWN address, and the FE port Infra registered for this
+      # app. Binding 0.0.0.0 on a shared server is how a copied setting ends up
+      # answering for another app.
+      - "${CAM_BIND_IP:?set CAM_BIND_IP to this server's own private IP, e.g. 172.28.85.50}:${FE_HOST_PORT:-8083}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    stop_grace_period: ${STOP_GRACE_PERIOD:-30s}
+    networks: [cam]
+
+networks:
+  cam:
+    name: ${CAM_NETWORK_NAME:-cam_fe_net}
+    driver: bridge
+    ipam:
+      config:
+        # Outside 172.16.0.0/12 and outside every office/site range the
+        # guideline lists. Confirm against Infra's register before first use.
+        - subnet: ${CAM_FE_SUBNET:-192.168.243.0/24}

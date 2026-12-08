@@ -22,7 +22,6 @@
 services:
   app:
     build: .
-    container_name: cloud-agent-app
     depends_on:
       db:
         condition: service_healthy
@@ -36,16 +35,12 @@ services:
       # The static frontend runs at :8080; the browser calls this API from there.
       FRONTEND_URL: http://localhost:8080
       CORS_ORIGINS: http://localhost:8080
-    # Apply migrations + seed, then serve. One worker keeps a single APScheduler;
-    # threads give the web side concurrency so a long scan can't block the UI.
-    # `flask seed` is a BOOTSTRAP: it creates instances only when the inventory
-    # is empty, so a restart never re-adds one deleted via the register page.
-    command: >
-      sh -c "python -m flask db upgrade &&
-             python -m flask seed &&
-             gunicorn --workers 1 --threads 4 --chdir Backend --bind 0.0.0.0:5000 wsgi:app"
+    # No `command`: the image's entrypoint applies migrations (under an advisory
+    # lock), seeds, then serves. Everything it does is an env switch — see
+    # deploy/app-entrypoint.sh.
     ports:
       - "5000:5000"
+    networks: [cam]
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:5000/api/ready', timeout=5).status==200 else 1)\""]
@@ -56,7 +51,6 @@ services:
 
   fe:
     build: ./Frontend
-    container_name: cloud-agent-fe
     restart: unless-stopped
     depends_on:
       - app
@@ -67,10 +61,10 @@ services:
       BACKEND_ORIGIN: http://app:5000
     ports:
       - "8080:80"
+    networks: [cam]
 
   db:
     image: postgres:16-alpine
-    container_name: cloud-agent-db
     restart: unless-stopped
     environment:
       POSTGRES_USER: cloudagent
@@ -85,6 +79,21 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    networks: [cam]
 
 volumes:
   cloud_agent_pgdata:
+
+# R8. Docker's default bridge pool is 172.17–172.31, inside the VPC's
+# 172.16.0.0/12: a default network silently hides the routes to ApsaraDB, the
+# Synology and the office from the host it runs on. Every network is therefore
+# pinned to a /24 outside that range and outside the office ranges.
+# CAM_SUBNET must be the /24 Infra assigned this app in the port-and-subnet
+# register — unique per server, not just per app.
+networks:
+  cam:
+    name: ${CAM_NETWORK_NAME:-cam_net}
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${CAM_SUBNET:-192.168.242.0/24}

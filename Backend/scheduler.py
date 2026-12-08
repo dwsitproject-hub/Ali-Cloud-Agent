@@ -225,14 +225,68 @@ def _maybe_auto_alert(scan: dict) -> None:
     state.set_last_alert(alert)
 
 
+def scan_is_due(now=None) -> bool:
+    """Whether this cycle still needs a scan, or another node already did it.
+
+    Asked while holding the lock, because the lock alone is not enough. A lock
+    stops two nodes scanning at the same moment; it does nothing about two nodes
+    whose timers are a few seconds apart, which each take it uncontended and
+    produce two scans and two alert emails per interval. (That is not
+    hypothetical — it is what the first two-container run of this did.)
+
+    True when the lock is off (one node, today's behaviour), when nothing has
+    ever been scanned, or when the last run is old enough that the cycle is
+    genuinely uncovered.
+    """
+    if not config.SCAN_LEADER_LOCK:
+        return True
+    try:
+        previous = state.last_scan_at()
+    except Exception:
+        # Never let an unanswerable question stop the monitor scanning.
+        log.exception("could not read the previous scan time; scanning")
+        return True
+    if previous is None:
+        return True
+    now = now or datetime.now(timezone.utc)
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=timezone.utc)
+    elapsed = (now - previous).total_seconds()
+    due_after = config.SCAN_INTERVAL_MINUTES * 60 * config.SCAN_DUE_FRACTION
+    return elapsed >= due_after
+
+
+def _run_if_leader() -> None:
+    """Run one cycle, but only once across the deployment.
+
+    Two gates, and both are needed. The lock makes the check-then-scan atomic,
+    so two nodes cannot both conclude a scan is due; the due check is what makes
+    it one scan per INTERVAL rather than one scan per node per interval.
+
+    Only the SCHEDULED cycle is gated. ``/api/scan`` stays ungated on purpose:
+    a person pressing Scan is asking this node to scan now, and refusing them
+    because the other node happens to hold the lock would be a bug, not a
+    safeguard.
+    """
+    import leader
+
+    with leader.scan_leadership() as is_leader:
+        if not is_leader:
+            return
+        if not scan_is_due():
+            log.info("another node has already scanned this cycle; standing down")
+            return
+        run_scan_job()
+
+
 def _scan_job() -> None:
     """APScheduler entry point. Runs in a background thread with no request
     context, so push the captured Flask app context for DB access."""
     if _app is not None:
         with _app.app_context():
-            run_scan_job()
+            _run_if_leader()
     else:
-        run_scan_job()
+        _run_if_leader()
 
 
 def start(app=None) -> BackgroundScheduler:

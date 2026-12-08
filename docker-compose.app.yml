@@ -23,16 +23,14 @@ services:
   app:
     build: .
     image: cloud-agent-monitoring:latest
-    container_name: cloud-agent-app
     restart: unless-stopped
     env_file:
       - .env
-    # `flask seed` is a BOOTSTRAP: it creates instances only when the inventory
-    # is empty, so a restart never re-adds one deleted via the register page.
-    command: >
-      sh -c "python -m flask db upgrade &&
-             python -m flask seed &&
-             gunicorn --workers 1 --threads 4 --chdir Backend --bind 0.0.0.0:5000 wsgi:app"
+    # No `command`: the image's entrypoint applies migrations (under an advisory
+    # lock so two containers cannot race Alembic), seeds, then serves under
+    # gunicorn. `flask seed` is a BOOTSTRAP — it creates instances only when the
+    # inventory is empty, so a restart never re-adds one deleted via the
+    # register page. See deploy/app-entrypoint.sh for the env switches.
     ports:
       # host:container. Shared box? Override APP_HOST_PORT to avoid a clash on 5000
       # (check first: sudo ss -tlnp | grep ':5000 '). The TLS proxy/SLB forwards here.
@@ -49,3 +47,20 @@ services:
       timeout: 10s
       retries: 5
       start_period: 20s
+    # Docker's default is 10 s. DRAIN_SECONDS (if set) plus gunicorn's graceful
+    # shutdown must both fit inside this, or the container is SIGKILLed in the
+    # middle of the drain and in-flight requests are dropped.
+    stop_grace_period: ${STOP_GRACE_PERIOD:-30s}
+    networks: [cam]
+
+# R8. See docker-compose.yml for why this is pinned: Docker's default bridge
+# pool (172.17–172.31) sits inside the VPC's 172.16.0.0/12 and silently hides
+# the routes to ApsaraDB, the Synology and the office. CAM_SUBNET must be the
+# /24 Infra assigned this app, unique per server.
+networks:
+  cam:
+    name: ${CAM_NETWORK_NAME:-cam_net}
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${CAM_SUBNET:-192.168.242.0/24}

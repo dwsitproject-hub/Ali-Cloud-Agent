@@ -18,9 +18,12 @@ RUN pip install --no-cache-dir -r Backend/requirements.txt
 COPY Backend/ Backend/
 COPY Frontend/ Frontend/
 
+# Entrypoint: migrations (advisory-locked), seed, then gunicorn. Everything it
+# does is an env switch, so one image serves dev, staging, the Zone B pilot and
+# both production nodes — see deploy/app-entrypoint.sh.
+COPY deploy/app-entrypoint.sh /usr/local/bin/app-entrypoint.sh
+RUN chmod +x /usr/local/bin/app-entrypoint.sh
+
 EXPOSE 5000
 
-# Default: serve via gunicorn. One worker => a single APScheduler; --threads
-# gives the web side concurrency so a long scan can't block dashboard polling.
-# docker-compose overrides `command` to run migrations + seed first.
-CMD ["gunicorn", "--workers", "1", "--threads", "4", "--chdir", "Backend", "--bind", "0.0.0.0:5000", "wsgi:app"]
+CMD ["/usr/local/bin/app-entrypoint.sh"]

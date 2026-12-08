@@ -651,6 +651,83 @@ def credentials_present() -> bool:
     return bool(ACCESS_KEY_ID and ACCESS_KEY_SECRET)
 
 
+# --- High availability (two nodes, one in each zone) -------------------------
+# Every setting here defaults to TODAY's single-node behaviour, so the running
+# production deployment is unchanged until each one is switched on deliberately.
+# See Docs/HA-READINESS.md for the rule-by-rule reasoning.
+
+# R5. The scan job must run ONCE per cycle across the whole deployment, not once
+# per node: two scanners means duplicate scan rows, duplicate alert emails and
+# two rounds of SSH diagnostics against every monitored host each cycle.
+#
+# A lock rather than a designated active node. "Zone A active, Zone B standby"
+# was the obvious answer and is the wrong one for a MONITOR: a standby that is
+# not scanning cannot see the outage that killed Zone A, which is exactly the
+# 2026-11-25 incident this codebase already carries defences for. With a lock
+# the leader is re-elected every cycle, so the surviving node takes over within
+# one interval and nobody has to notice.
+SCAN_LEADER_LOCK = _b("SCAN_LEADER_LOCK", False)
+# Postgres advisory locks are keyed by a 64-bit integer, global to the database.
+# Change it only if another application shares this database and collides.
+SCAN_LEADER_LOCK_KEY = _int("SCAN_LEADER_LOCK_KEY", 7310011)
+
+# The lock alone does NOT give one scan per interval, and that is easy to miss:
+# it only stops two nodes scanning AT THE SAME MOMENT. Two nodes started a few
+# seconds apart each tick on their own schedule, each takes the lock
+# uncontended, and the fleet quietly runs two scans and two alert emails per
+# interval — which is exactly what a first run of this showed.
+#
+# So the leader also asks whether a scan is DUE: still holding the lock, it
+# re-reads the last run's timestamp and stands down if the cycle has already
+# been covered. A fraction rather than the whole interval because APScheduler
+# fires a little early or late and a cycle takes time to write its row; 0.75
+# leaves room for both without opening a window for a second scan.
+SCAN_DUE_FRACTION = float(_clean(os.getenv("SCAN_DUE_FRACTION", "0.75")) or 0.75)
+
+# R6 / optional. Redis is a CACHE here and never a source of truth: the app must
+# start, scan and serve with REDIS_URL unset, unreachable or empty. Used for
+# (a) the leader lock when SCAN_LEADER_BACKEND=redis, and (b) a short-TTL cache
+# in front of /api/status, which both nodes otherwise rebuild from the same rows
+# on every dashboard poll.
+REDIS_URL = _clean(os.getenv("REDIS_URL", ""))
+REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")  # verbatim; may contain '#'
+# "postgres" (default) or "redis". Postgres is already a hard dependency — if it
+# is down there is nothing to scan into — so it is the safer place to hold the
+# lock. Redis is offered because the platform standard asks for it.
+SCAN_LEADER_BACKEND = _clean(os.getenv("SCAN_LEADER_BACKEND", "postgres")).lower()
+# 0 disables the cache even when REDIS_URL is set.
+STATUS_CACHE_SECONDS = _int("STATUS_CACHE_SECONDS", 0)
+
+# R1. Hops in front of this app that may set X-Forwarded-*. After cutover that is
+# WAF -> ALB -> FE nginx (3), plus the ALB's internal listener on the FE->BE leg.
+# 0 keeps Werkzeug's own behaviour (trust nothing), which is correct today.
+# Getting this wrong in either direction matters: too low and request.scheme
+# reads "http" behind TLS, which silently disables Flask-WTF's HTTPS referer
+# check; too high and a client can forge its own source address.
+TRUST_PROXY_HOPS = _int("TRUST_PROXY_HOPS", 0)
+
+# Graceful stop. On SIGTERM the node first reports NOT ready so the load balancer
+# drains it, then finishes in-flight work. 0 = exit immediately (today).
+# The ALB's connection draining is 30 s, so ~25 s leaves room to exit first.
+DRAIN_SECONDS = _int("DRAIN_SECONDS", 0)
+
+# Two BE nodes double the connections this app opens against ApsaraDB. Unset
+# leaves SQLAlchemy's own default (pool_size 5, max_overflow 10) exactly as it
+# is today; set it from env and check it against the instance's max_connections.
+PG_POOL_MAX = _int("PG_POOL_MAX", 0)
+
+# How long the database may be unreachable before /health/ready reports 503.
+#
+# A readiness probe should mean "this node is worse than its peers". Every node
+# of every app checks the SAME managed instance, so a plain DB check turns one
+# ApsaraDB failover into every node in the fleet going unhealthy at the same
+# moment, leaving the load balancer with nowhere to send traffic — worse than no
+# check at all, because pool_pre_ping would have carried most requests through.
+# A grace window keeps the node in service for a brief failover and only sheds
+# it once the fault is really this node's.
+READY_DB_GRACE_SECONDS = _int("READY_DB_GRACE_SECONDS", 0)
+
+
 _INSECURE_SECRET_KEY = "dev-insecure-change-me"
 
 
@@ -674,6 +751,24 @@ def validate_startup() -> tuple[list, list]:
         errors.append(
             "SECRET_KEY must be set to a strong random value in production "
             '(python -c "import secrets; print(secrets.token_urlsafe(48))")')
+
+    # HA settings are checked in every mode: a leader lock that silently does not
+    # hold is the one failure here that looks exactly like success — both nodes
+    # scan, and you find out from the duplicate alert emails.
+    if SCAN_LEADER_BACKEND not in ("postgres", "redis"):
+        errors.append(
+            f"SCAN_LEADER_BACKEND={SCAN_LEADER_BACKEND!r} is not understood "
+            "(use 'postgres' or 'redis')")
+    if SCAN_LEADER_LOCK and SCAN_LEADER_BACKEND == "redis" and not REDIS_URL:
+        errors.append(
+            "SCAN_LEADER_BACKEND=redis needs REDIS_URL — without it the lock "
+            "cannot be held and EVERY node would scan and alert")
+    if STATUS_CACHE_SECONDS and not REDIS_URL:
+        warnings.append(
+            "STATUS_CACHE_SECONDS is set but REDIS_URL is empty — /api/status "
+            "is not cached (each node rebuilds it per poll)")
+    if TRUST_PROXY_HOPS < 0:
+        errors.append("TRUST_PROXY_HOPS cannot be negative")
 
     if MOCK_MODE:
         return errors, warnings

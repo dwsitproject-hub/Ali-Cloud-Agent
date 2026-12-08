@@ -1,0 +1,96 @@
+# Cloud Agent Monitoring — BACKEND NODE, high-availability shape.
+#
+# ONE backend container per backend server, matching the guideline's runbook
+# (phase 5). Run it on each backend server; the ALB spreads traffic across the
+# two zones. PM's first test ran two containers on one box only because the
+# second server did not exist yet, and the guideline now says not to copy that.
+#
+#   cp deploy/env.app.example /opt/cam-pilot/.env   # fill it; HA block at the end
+#   docker compose --project-directory /opt/cam-pilot \
+#     -f docker-compose.ha.backend.yml up -d --build
+#
+# Settings live in /opt/<app>-pilot/, outside the git checkout, so a pull never
+# overwrites them — that is what deploy/ha/dc.sh wraps.
+#
+# Test servers (guideline, Environment reference):
+#   BE Zone A Test  172.28.85.51     BE Zone B  172.28.96.51
+#   FE Zone A Test  172.28.85.50     FE Zone B  172.28.96.50
+# Note 172.28.85.51 is the ZONE A test backend, not Zone B.
+#
+# What makes this different from docker-compose.app.yml:
+#
+#   * No container_name (R2), so the image is identical on every node.
+#   * CAM_BIND_IP — the server's OWN private address, never 0.0.0.0. The
+#     guideline's troubleshooting table has "frontend container exits with code
+#     255 / bound to another server's IP (a copied setting)" for exactly this.
+#   * The network is pinned to a /24 outside 172.16.0.0/12 AND outside the
+#     office ranges (R8).
+#   * RUN_MIGRATIONS=false — deploy/ha/release.sh migrates ONCE before the
+#     containers roll. db_upgrade.py takes an advisory lock either way.
+#   * SCAN_LEADER_LOCK=true — two nodes, exactly one scanner per cycle.
+#   * DRAIN_SECONDS + stop_grace_period — on SIGTERM the node reports NOT ready,
+#     waits for the ALB to drain it, and only then exits.
+services:
+  app:
+    build: .
+    image: cloud-agent-monitoring:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # One scanner per cycle across both nodes.
+      SCAN_LEADER_LOCK: ${SCAN_LEADER_LOCK:-true}
+      SCAN_LEADER_BACKEND: ${SCAN_LEADER_BACKEND:-postgres}
+      # Migrations are a release step, not a boot step.
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-false}
+      # Seeding is idempotent and only fills an empty inventory, so it is
+      # harmless here; set false once the inventory is established.
+      RUN_SEED: ${RUN_SEED:-true}
+      # Hops that really prepend X-Forwarded-For, counted for YOUR path.
+      # On the test path it is 2 — the frontend nginx and the ALB's internal
+      # listener (which is set to "X-Forwarded-For: Add"). Production adds the
+      # public ALB, and the WAF if one is in front: count them, do not guess.
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-2}
+      # Below GUNICORN_GRACEFUL_TIMEOUT (30) and below stop_grace_period, or the
+      # container is killed mid-drain; above the ALB's ~4 s to notice a node is
+      # unready, or draining achieves nothing.
+      DRAIN_SECONDS: ${DRAIN_SECONDS:-10}
+      # One container per node now, so two pools against the instance rather
+      # than four. Check the sum against the instance's max_connections.
+      PG_POOL_MAX: ${PG_POOL_MAX:-10}
+      # Keep this node in service through a brief ApsaraDB failover: every node
+      # of every app probes the same instance, so an instant 503 takes the whole
+      # fleet out at once and leaves the ALB nowhere to send traffic.
+      READY_DB_GRACE_SECONDS: ${READY_DB_GRACE_SECONDS:-20}
+    volumes:
+      # The diagnostics SSH key. This app has no uploads and needs no Synology
+      # mount — see Docs/HA-READINESS.md §2. The key must exist on BOTH nodes,
+      # or on-breach evidence is empty whenever this node holds the scan lock.
+      - ./secrets:/run/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:5000/health/live', timeout=5).status==200 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # Docker's default is 10 s, which SIGKILLs the container in the middle of a
+    # 10 s drain. The guideline's figure is 25 s of in-flight work inside a 30 s
+    # grace; keep this the largest of the three timeouts.
+    stop_grace_period: ${STOP_GRACE_PERIOD:-30s}
+    networks: [cam]
+    ports:
+      # This server's OWN address, and the BE port Infra registered for this app.
+      # Both nodes' addresses go into the ALB backend server group.
+      - "${CAM_BIND_IP:?set CAM_BIND_IP to this server's own private IP, e.g. 172.28.85.51}:${BE_HOST_PORT:-13011}:5000"
+
+networks:
+  cam:
+    name: ${CAM_NETWORK_NAME:-cam_net}
+    driver: bridge
+    ipam:
+      config:
+        # Outside the VPC (172.16.0.0/12) AND outside every office/site range
+        # the guideline lists: 172.30.0.0/16, 10.1.1.0/24, 192.168.100.0/29,
+        # 172.16.0.0/16, 172.31.64.0/20, 10.10.10.0/24, 192.168.1.0/24,
+        # 172.23.0.0/16. Confirm against Infra's register before first use.
+        - subnet: ${CAM_SUBNET:-192.168.242.0/24}

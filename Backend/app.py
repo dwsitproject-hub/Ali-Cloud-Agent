@@ -19,6 +19,10 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
+import signal
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,6 +31,7 @@ from flask_cors import CORS
 from flask_login import LoginManager, current_user
 from flask_migrate import Migrate
 from flask_wtf.csrf import CSRFProtect, generate_csrf
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 import config
 import scheduler
@@ -38,9 +43,26 @@ from db import db
 # Endpoints reachable without a login session.
 _PUBLIC_ENDPOINTS = {
     "static", "main.health", "main.ready",
+    # The load balancer's own probe paths (see Docs/HA-READINESS.md). Same
+    # handlers as /api/health and /api/ready; the ALB is specified against these.
+    "main.health_live", "main.health_ready",
     "auth.login", "auth.info", "auth.dev_login", "auth.logout",
     "auth.oidc_login", "auth.oidc_callback",
 }
+
+# --- Graceful stop -----------------------------------------------------------
+# Set on SIGTERM. While draining, readiness reports 503 so the load balancer
+# stops sending new requests to this node, but liveness stays 200 and in-flight
+# work is allowed to finish — a scan cycle may be tens of seconds into SSH
+# collection and holding the scan lock.
+_draining = threading.Event()
+
+# When the database first started failing, for READY_DB_GRACE_SECONDS. Every
+# node of every application probes the SAME managed instance, so an unguarded DB
+# check turns one ApsaraDB failover into every node going unhealthy at once and
+# the load balancer having nowhere left to send traffic.
+_db_failing_since: float | None = None
+_db_state_lock = threading.Lock()
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -65,24 +87,73 @@ def health():
     return jsonify(ok=True)
 
 
-@main_bp.route("/api/ready")
-def ready():
-    """Readiness: dependencies are healthy (public).
+@main_bp.route("/health/live")
+def health_live():
+    """Liveness on the path the load balancer is configured against (public).
 
-    Verifies DB connectivity and reports how stale the last scan is (a proxy
-    for scheduler liveness). Returns 503 if the DB is unreachable so an
-    orchestrator / uptime check can react; scan staleness is reported but is
-    non-fatal (a fresh boot legitimately has no scan yet)."""
+    Deliberately identical to ``/api/health``: the ALB's BE health check and the
+    container healthcheck must agree on what "up" means, and a second definition
+    is a second thing to get wrong. Still 200 while draining — the process IS
+    alive, it is only refusing new traffic."""
+    return jsonify(ok=True)
+
+
+def _diag_key_present() -> bool:
+    """Whether the on-breach diagnostics SSH key is mounted on this node.
+
+    Reported by readiness, never fatal. Two backend nodes means two copies of
+    this key, and whichever node holds the scan lock is the one that collects
+    evidence — so a node missing it produces alerts with an empty evidence
+    section rather than an error anyone would notice.
+    """
+    try:
+        path = getattr(config, "DIAG_SSH_KEY", "") or "/run/secrets"
+        if os.path.isfile(path):
+            return True
+        return os.path.isdir(path) and bool(os.listdir(path))
+    except Exception:
+        return False
+
+
+def _readiness() -> tuple[dict, int]:
+    """Shared body of ``/api/ready`` and ``/health/ready``.
+
+    Verifies DB connectivity and reports how stale the last scan is (a proxy for
+    scheduler liveness). Scan staleness is reported but never fatal — a fresh
+    boot legitimately has no scan yet, and with the leader lock on, a node that
+    is not the leader never writes one.
+
+    A database failure sheds this node only once it has lasted longer than
+    READY_DB_GRACE_SECONDS. Readiness should mean "this node is worse than its
+    peers"; a shared managed instance going away briefly is not that, and
+    answering 503 across the whole fleet at once leaves the load balancer with
+    no node to pick. pool_pre_ping already recovers the dropped sessions.
+    """
+    global _db_failing_since
     from sqlalchemy import text
 
     checks = {}
     ok = True
+
     try:
         db.session.execute(text("SELECT 1"))
         checks["db"] = "ok"
+        with _db_state_lock:
+            _db_failing_since = None
     except Exception as exc:  # pragma: no cover - exercised only when DB is down
         checks["db"] = f"error: {type(exc).__name__}"
-        ok = False
+        now = time.monotonic()
+        with _db_state_lock:
+            if _db_failing_since is None:
+                _db_failing_since = now
+            failing_for = now - _db_failing_since
+        checks["db_failing_seconds"] = round(failing_for, 1)
+        if failing_for >= config.READY_DB_GRACE_SECONDS:
+            ok = False
+        else:
+            # Inside the grace window: still in service, but say so plainly so
+            # this is never mistaken for a healthy database.
+            checks["db_within_grace"] = True
 
     age = None
     stale = None
@@ -101,11 +172,66 @@ def ready():
     checks["last_scan_age_seconds"] = age
     checks["scan_stale"] = stale
 
-    return jsonify(ok=ok, checks=checks), (200 if ok else 503)
+    # The fleet's readiness documents report a `files` key beside `db` (PM:
+    # {"ok":true,"db":"ok","files":"smb2"}), because a backend whose shared
+    # upload mount is missing would write to local disk and must leave the load
+    # balancer. This app has no uploads and needs no Synology mount, so the
+    # honest answer is "none" rather than a mount invented to match the shape —
+    # but the key is here so a reader comparing nodes across apps is not left
+    # wondering whether the check is missing or the dependency is.
+    #
+    # The diagnostics SSH key IS a file dependency, and a missing one is
+    # reported, never fatal: without it the on-breach evidence is empty, which
+    # is a degraded alert, not an unservable node.
+    checks["files"] = "none (no shared file store)"
+    checks["diag_key"] = "ok" if _diag_key_present() else "missing"
+
+    if _draining.is_set():
+        checks["draining"] = True
+        ok = False
+
+    return {"ok": ok, "checks": checks}, (200 if ok else 503)
+
+
+@main_bp.route("/api/ready")
+def ready():
+    """Readiness: dependencies are healthy (public)."""
+    payload, code = _readiness()
+    return jsonify(payload), code
+
+
+@main_bp.route("/health/ready")
+def health_ready():
+    """Readiness on the path the ALB's backend server group checks (public)."""
+    payload, code = _readiness()
+    return jsonify(payload), code
+
+
+_STATUS_CACHE_KEY = "cam:status"
 
 
 @main_bp.route("/api/status")
 def status():
+    # The dashboard polls this, and with two backend nodes both rebuild the same
+    # document from the same rows on every poll. When Redis is configured, share
+    # it for a few seconds. Off by default; identical for every signed-in user,
+    # so nothing user-specific is cached. Staleness is bounded by the TTL and
+    # the page refreshes on its own anyway.
+    if config.STATUS_CACHE_SECONDS > 0:
+        import cache
+        cached = cache.get_json(_STATUS_CACHE_KEY)
+        if cached is not None:
+            cached["cached"] = True
+            return jsonify(cached)
+
+    snap = _build_status()
+    if config.STATUS_CACHE_SECONDS > 0:
+        import cache
+        cache.set_json(_STATUS_CACHE_KEY, snap, config.STATUS_CACHE_SECONDS)
+    return jsonify(snap)
+
+
+def _build_status() -> dict:
     snap = state.snapshot()
     snap["config"] = {
         "mode": "mock" if (config.MOCK_MODE or not config.credentials_present()) else "live",
@@ -117,7 +243,7 @@ def status():
     # duplicated in JS so the page and the alert email cannot drift apart.
     import guidance
     snap["guidance"] = guidance.for_api()
-    return jsonify(snap)
+    return snap
 
 
 @main_bp.route("/api/scan", methods=["POST"])
@@ -160,17 +286,40 @@ def create_app() -> Flask:
     # No template/static folders: this backend serves JSON only. The UI is the
     # separate static frontend in Frontend/ (its own nginx).
     app = Flask(__name__)
+
+    # Recover from stale/closed pooled connections (managed Postgres drops idle
+    # ones); pre_ping validates before use, recycle caps connection age.
+    engine_options = {"pool_pre_ping": True, "pool_recycle": 280}
+    if config.PG_POOL_MAX > 0:
+        # Two backend nodes double the connections this app opens against the
+        # instance. Unset leaves SQLAlchemy's own defaults, i.e. today's
+        # behaviour; set it and check the sum against max_connections.
+        engine_options["pool_size"] = config.PG_POOL_MAX
+        engine_options["max_overflow"] = 0
+
     app.config.update(
         SECRET_KEY=config.SECRET_KEY,
         SQLALCHEMY_DATABASE_URI=config.DATABASE_URL,
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
-        # Recover from stale/closed pooled connections (managed Postgres drops
-        # idle ones); pre_ping validates before use, recycle caps connection age.
-        SQLALCHEMY_ENGINE_OPTIONS={"pool_pre_ping": True, "pool_recycle": 280},
+        SQLALCHEMY_ENGINE_OPTIONS=engine_options,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE=config.SESSION_COOKIE_SAMESITE,
         SESSION_COOKIE_SECURE=config.SESSION_COOKIE_SECURE,
     )
+
+    # Behind WAF -> ALB -> FE nginx (and the ALB's internal FE->BE listener) the
+    # client address and scheme arrive in X-Forwarded-*. Trust exactly as many
+    # hops as are really in front of this node and no more: too few and
+    # request.scheme reads "http" under TLS, which silently stops Flask-WTF
+    # applying its HTTPS referer check; too many and a client can forge its own
+    # source address by sending the header itself. 0 (today's single-node
+    # deployment, where nothing is trusted) leaves Werkzeug untouched.
+    if config.TRUST_PROXY_HOPS > 0:
+        hops = config.TRUST_PROXY_HOPS
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=hops, x_proto=hops,
+                                x_host=hops, x_port=hops, x_prefix=0)
+        logging.getLogger("config").info(
+            "trusting X-Forwarded-* from %s proxy hop(s)", hops)
 
     # Allow the separate frontend origin to call the API with credentials
     # (session cookie). Never "*" with credentials; pin to CORS_ORIGINS.
@@ -208,6 +357,13 @@ def create_app() -> Flask:
         # Let CORS preflights through untouched (they carry no auth).
         if request.method == "OPTIONS":
             return None
+        # No route matched: let Flask answer 404 rather than redirecting an
+        # anonymous caller to the login page. R3's check for an API-only backend
+        # is "open http://<BE>:<port>/ — anything but 404 fails", and a backend
+        # that answers "/" with a 302 to the frontend both fails that check and
+        # advertises the frontend URL to anyone who probes the port.
+        if request.endpoint is None:
+            return None
         if request.endpoint in _PUBLIC_ENDPOINTS:
             return None
         if current_user.is_authenticated:
@@ -228,6 +384,62 @@ def create_app() -> Flask:
     return app
 
 
+_previous_sigterm = None
+
+
+def _drain_and_exit(signum, _frame) -> None:
+    """SIGTERM: leave the load balancer's rotation, THEN let the server stop.
+
+    Order matters. Readiness has to start failing first, because the ALB only
+    learns this node is going away by probing it — at the agreed 2 s interval
+    and threshold of 2 it stops sending new requests about four seconds later.
+    Exiting the instant SIGTERM arrives is what makes a rolling release drop the
+    requests that were already in flight.
+
+    The waiting happens on a background thread and this handler returns at once,
+    so the WSGI server keeps serving during the drain. When the wait is over the
+    server's own SIGTERM handler is put back and the signal re-raised, so
+    gunicorn performs its normal graceful shutdown rather than being bypassed.
+    Keep DRAIN_SECONDS below gunicorn's --graceful-timeout (default 30 s), or
+    the master SIGKILLs the worker before it can finish.
+
+    The scheduler is stopped without waiting for a cycle in flight: that cycle
+    holds the scan lock, the lock is released when the process ends either way,
+    and the other node then takes the next cycle.
+    """
+    if _draining.is_set():
+        return
+    _draining.set()
+    # Put the server's own handler back NOW, while we are still on the main
+    # thread: signal.signal() raises "signal only works in main thread" from the
+    # drain thread, and the first version of this did exactly that — the thread
+    # died, nothing re-raised SIGTERM, and docker SIGKILLed the container (137).
+    # A second SIGTERM during the drain therefore goes straight to gunicorn,
+    # which is the right reading of pressing stop twice.
+    try:
+        signal.signal(
+            signal.SIGTERM,
+            _previous_sigterm if callable(_previous_sigterm) else signal.SIG_DFL)
+    except ValueError:  # pragma: no cover - not the main thread
+        pass
+    logging.getLogger("shutdown").info(
+        "SIGTERM: readiness now reports 503; draining for %ss",
+        config.DRAIN_SECONDS)
+    threading.Thread(target=_finish_drain, name="drain", daemon=True).start()
+
+
+def _finish_drain() -> None:
+    log = logging.getLogger("shutdown")
+    if config.DRAIN_SECONDS > 0:
+        time.sleep(config.DRAIN_SECONDS)
+    try:
+        scheduler.shutdown()
+    except Exception:
+        log.exception("scheduler shutdown failed during drain")
+    log.info("drain complete; handing back to the server's own shutdown")
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def _bootstrap(app: Flask) -> None:
     # Start the scheduler; it runs the first scan immediately in a background
     # thread (so the server starts serving right away instead of blocking on
@@ -236,6 +448,18 @@ def _bootstrap(app: Flask) -> None:
     # background jobs run inside an application context.
     scheduler.start(app)
     atexit.register(scheduler.shutdown)
+
+    # Graceful stop for rolling releases. Only in the main thread (signal
+    # handlers cannot be installed elsewhere) and only when a drain was asked
+    # for, so the default stays today's immediate exit.
+    if config.DRAIN_SECONDS > 0 and threading.current_thread() is threading.main_thread():
+        global _previous_sigterm
+        try:
+            _previous_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _drain_and_exit)
+        except ValueError:  # pragma: no cover - not the main thread after all
+            logging.getLogger("shutdown").warning(
+                "could not install the SIGTERM drain handler")
 
 
 if __name__ == "__main__":

@@ -14,7 +14,6 @@ services:
   fe:
     build: ./Frontend
     image: cloud-agent-frontend:latest
-    container_name: cloud-agent-fe
     restart: unless-stopped
     environment:
       # Browser-facing API base (usually the same single origin as the site).
@@ -25,3 +24,22 @@ services:
       # host:container. Shared box? Override FE_HOST_PORT to avoid a clash on 80
       # (check first: sudo ss -tlnp | grep ':80 '). The TLS proxy/SLB forwards here.
       - "${FE_HOST_PORT:-80}:80"
+    # The same endpoint the ALB's frontend server group checks (it uses HEAD).
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    stop_grace_period: ${STOP_GRACE_PERIOD:-30s}
+    networks: [cam]
+
+# R8. Pinned for the same reason as the backend's: a default Docker network on
+# a frontend node hides the route to the ALB's internal listener addresses.
+networks:
+  cam:
+    name: ${CAM_NETWORK_NAME:-cam_fe_net}
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${CAM_FE_SUBNET:-192.168.243.0/24}

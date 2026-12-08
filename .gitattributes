@@ -1,0 +1,22 @@
+# Line endings.
+#
+# A shell script that reaches a Linux image with CRLF does not run: the kernel
+# reads the shebang as "/bin/sh", which does not exist, and the error is
+# "not found" naming a path that is plainly there. This bit the frontend image
+# once already — 40-config-js.sh was rewritten on Windows, and nginx then had no
+# upstream.conf to include. Force LF for everything that is executed inside a
+# container or read by one, whatever the checkout's core.autocrlf says.
+* text=auto eol=lf
+*.sh text eol=lf
+*.inc text eol=lf
+*.template text eol=lf
+Dockerfile text eol=lf
+*.yml text eol=lf
+*.py text eol=lf
+
+# Never touched.
+*.png binary
+*.jpg binary
+*.ico binary
+*.pdf binary
+*.docx binary

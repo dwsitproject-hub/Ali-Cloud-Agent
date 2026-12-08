@@ -109,12 +109,32 @@ dashboard shows everything grouped by environment. Access is gated by SSO
   and topping up by id used to resurrect deleted instances on each restart.
   `--force` restores the stock inventory deliberately.
 - `Backend/wsgi.py` - gunicorn entry (`--workers 1`; inserts Backend/ on path).
+- `Backend/leader.py` - **which node runs the scan this cycle** (R5). Advisory
+  lock on Postgres (default) or Redis; `last_outcome()` distinguishes "held"
+  from "could not be evaluated", which both yield True.
+- `Backend/cache.py` - optional Redis, cache only, fails soft everywhere.
+- `Backend/scripts/db_upgrade.py` - `flask db upgrade` under a BLOCKING advisory
+  lock, so two containers starting together cannot race Alembic.
+- `Backend/scripts/ha_check.py` - the HA self-check, run inside the app image.
+- `Backend/scripts/route_inventory.py` - every route with its caller and its API
+  Gateway candidacy, GENERATED (`--check` fails on a route nobody classified,
+  `--markdown` regenerates `Docs/API-ROUTES.md`). A hand-written route list is
+  wrong the week after the next route lands, and "no external callers" is
+  exactly the claim an audit leans on.
+- `deploy/app-entrypoint.sh` - the image's entrypoint: migrations, seed, then
+  gunicorn, all as env switches (`RUN_MIGRATIONS`, `RUN_SEED`, `GUNICORN_*`).
+- `deploy/ha/preflight.sh` - read-only, run as root on a server BEFORE deploying:
+  right host, settings filled in, port free, Docker subnet clear of the reserved
+  ranges, routes not captured by a bridge, DB/Redis/Internet reachable.
+  `deploy/ha/dc.sh` wraps `docker compose` with the project name and the settings
+  folder; `deploy/ha/release.sh` detaches to a ref, builds, migrates once, recreates.
 
 ## HTTP API
 **API-only backend** (UI is the separate static frontend). GET `/api/status` |
 POST `/api/scan` (`?auto_alert=true`) | POST `/api/send` | GET `/api/csrf` |
 GET `/api/health` (liveness, public) | GET `/api/ready` (readiness: DB + scan
-freshness, public) | GET `/api/containers/usage` (`?instance_id=&days=`) |
+freshness, public) | GET `/health/live` + `/health/ready` (the same two on the
+paths the ALB is configured against, public) | GET `/api/containers/usage` (`?instance_id=&days=`) |
 GET `/api/metrics/history` (`?instance_id=&hours=` or
 `&from=&to=&points=`; points carry `s` = scans in that bucket, plus a top-level
 `gaps` list of windows where no scan ran) | GET/POST `/api/instances`, GET `/api/instances/meta`,
@@ -260,6 +280,22 @@ are not duplicated onto every metric row and every history entry.
   was absent, nothing describes that window for ANY instance) from **the metric
   stopped reporting** (solid amber; one agent went quiet while the monitor
   watched). Conflating them hides the worse one.
+- **A shell script with CRLF does not run in a Linux image, and the error names
+  a file that is plainly there.** The kernel reads the shebang as `/bin/sh\r`,
+  which does not exist, so the container answers
+  `sh: /docker-entrypoint.d/40-config-js.sh: not found` for a file `ls` shows.
+  Editing the file on Windows is enough to do it. The trap is that
+  `core.autocrlf=true` normalises it back to LF on commit, so **git stays
+  correct while the image is broken**: `docker build` copies the WORKING TREE,
+  and a diff of the committed file shows nothing wrong. The consequence is not a
+  broken script but a dead frontend - without the hook there is no
+  `upstream.conf`, and nginx refuses to start on `default.conf`'s
+  `proxy_pass http://cam_backend`. `.gitattributes` now pins `eol=lf` for
+  `*.sh`, `*.inc`, `*.template`, Dockerfiles, yml and py, so the checkout is LF
+  whatever a given clone's `core.autocrlf` says. Verify a change to the
+  entrypoint by RENDERING it, never by reading it:
+  `docker run --rm -e BACKEND_SERVERS=a:1,b:1 --entrypoint sh <fe-image> -c
+  '/docker-entrypoint.d/40-config-js.sh && nginx -t'`.
 - **`app.css`/`app.js` are cache-busted by a manual `?v=` string** in every page.
   Change either file and bump it in all of `Frontend/public/*.html`, or browsers
   serve the old copy after a deploy - a CSS change that adds a rule then fails
@@ -297,8 +333,53 @@ are not duplicated onto every metric row and every history entry.
   V8 sizes its heap from HOST memory unless `NODE_OPTIONS=--max-old-space-size`
   is set below the cap, so it grows past the limit and is OOM-killed instead of
   collecting.
-- Keep the scheduler to ONE process (single APScheduler). State is now in
-  Postgres, but the scheduler must still be single; run gunicorn `--workers 1`.
+- **A mutual-exclusion lock is not "runs once per interval".** Going two-node
+  (`SCAN_LEADER_LOCK=true`) needs BOTH gates in `scheduler._run_if_leader()`:
+  `leader.scan_leadership()` makes the decision atomic, and
+  `scheduler.scan_is_due()` is what makes it one scan per INTERVAL rather than
+  one per node per interval. With the lock alone, two containers whose timers
+  were three seconds apart each took it uncontended and the pair sent two alert
+  emails per cycle — measured, not theorised. `scan_is_due()` re-reads
+  `state.last_scan_at()` *while holding the lock* and stands down if the cycle
+  is already covered (`SCAN_DUE_FRACTION`, 0.75 of an interval). Leadership is
+  per cycle and never pinned to a zone: a standby that is not scanning cannot
+  observe the outage that killed the active node, which is the one failure a
+  monitor must survive. `/api/scan` is deliberately NOT gated — a person
+  pressing Scan is asking THIS node to scan now.
+- **The readiness probe must not be a fleet-wide kill switch.** Every node of
+  every app probes the same ApsaraDB instance, so a readiness check that 503s
+  the instant the DB blinks takes every node out of the load balancer at the
+  same moment and leaves it nowhere to send traffic — worse than no check,
+  since `pool_pre_ping` recovers the dropped sessions anyway.
+  `READY_DB_GRACE_SECONDS` keeps the node in service through a brief failover
+  while still reporting `db: error` and `db_within_grace`, so it is never
+  mistaken for a healthy database.
+- **The SIGTERM drain hands the signal back from the MAIN thread.**
+  `app._drain_and_exit()` restores gunicorn's own handler before spawning the
+  drain thread, because `signal.signal()` raises "signal only works in main
+  thread" anywhere else. The first version did it in the thread: the thread
+  died, nothing re-raised SIGTERM, gunicorn was never told to stop, and docker
+  SIGKILLed the container (exit 137). Keep `DRAIN_SECONDS` below
+  `GUNICORN_GRACEFUL_TIMEOUT` or the master kills the worker mid-drain.
+- **The backend answers 404 for an unmatched route, on purpose.**
+  `_require_login` returns early when `request.endpoint is None`. Before that,
+  `/` redirected an anonymous caller (302) to the frontend login — which fails
+  the HA guideline's api-only check *and* advertises the frontend URL to anyone
+  probing the port.
+- **Docker's default bridge pool overlaps the VPC.** 172.17–172.31 sits inside
+  `172.16.0.0/12`, and a default network silently hides the host's routes to
+  ApsaraDB, the Synology and the office. Every compose file pins its network
+  (`CAM_SUBNET` / `CAM_FE_SUBNET` / `CAM_DB_SUBNET`); the values shipped are
+  placeholders until Infra assigns from the register.
+- **Redis is a cache here and never a source of truth.** `Backend/cache.py`
+  fails soft at every call and logs once; the app starts, scans and serves with
+  `REDIS_URL` unset, unreachable or empty, and the tests assert it. There is no
+  server-side session to move — Flask signs the session into a cookie, so both
+  nodes already serve the same user as long as `SECRET_KEY` matches.
+- Keep the scheduler to ONE process per node (single APScheduler) unless
+  `SCAN_LEADER_LOCK=true`; `deploy/app-entrypoint.sh` refuses to start more than
+  one gunicorn worker without it. State is in Postgres, but each worker would
+  still run its own scheduler.
 - The scheduler's background scan + the immediate first scan run inside an
   app context (see `scheduler._scan_job`) — required for DB access.
 - `/api/scan` returns the live in-memory scan dict; `state.set_last_scan`
@@ -314,6 +395,35 @@ are not duplicated onto every metric row and every history entry.
   DirectMail `ap-southeast-1` (no Jakarta endpoint).
 - Migrations live in `Backend/migrations/` (pinned via `Migrate(directory=...)`).
 - Verify: `python -m py_compile` modules + run the pytest suite in mock mode.
+
+## High availability (two nodes, one per zone)
+`Docs/HA-READINESS.md` is the R1-R10 scorecard, the inventory, the critique sent
+back to the HA lead, what was built, and the re-check against the 8 Dec
+revision (incl. the runbook's T1-T11 mapped to what exists). Compose:
+`docker-compose.ha.backend.yml` and `docker-compose.ha.frontend.yml` - **one**
+container per server, not two: two on one host share that host's failure.
+`CAM_BIND_IP` publishes the port on THAT server's own address, never 0.0.0.0 -
+a bind address is the one setting that must not be copied between nodes, and on
+a shared server 0.0.0.0 answers for every other app's address too.
+`stop_grace_period` (30 s) must stay above `DRAIN_SECONDS`, or docker SIGKILLs
+mid-drain at its 10 s default. **Every HA
+setting defaults to today's single-node behaviour** - `SCAN_LEADER_LOCK=false`,
+`TRUST_PROXY_HOPS=0`, `DRAIN_SECONDS=0`, `PG_POOL_MAX=0`,
+`READY_DB_GRACE_SECONDS=0`, `REDIS_URL=""` - so the release changes nothing
+until a value is set. Verify a node with
+`docker compose -f docker-compose.ha.backend.yml exec app python Backend/scripts/ha_check.py`.
+The frontend reaches the backends through the ALB's INTERNAL listener
+(`BACKEND_SERVERS`, both zone addresses), never a backend IP; its upstream
+keepalive (10 s) must stay below the ALB's idle timeout (75 s), or a POST goes
+down a connection the ALB already closed and is not retried.
+`Docs/API-ROUTES.md` records the API Gateway position: **no route has an
+external caller**, so there is nothing to put behind the gateway - every
+integration this app has is outbound (CloudMonitor, DirectMail, SSH, ApsaraDB),
+and an outbound call is not a gateway route.
+The test/pilot nodes are FE Zone A 172.28.85.50, **BE Zone A 172.28.85.51**,
+FE Zone B 172.28.96.50, BE Zone B 172.28.96.51. `.85.51` is ZONE A despite
+looking like the Zone B pair; binding it as Zone B is how a container ends up
+published on an address the host does not have.
 
 ## Ideas / backlog
 - Docker container visibility (SSH `docker ps` or Docker API tier).

@@ -1,28 +1,39 @@
-# Rendered at container start (envsubst of ${BACKEND_ORIGIN}; see 40-config-js.sh).
-# The frontend is a single origin: it serves the static UI AND reverse-proxies the
-# API/auth to the backend, so the browser only ever talks to this one origin
-# (no cross-origin cookies needed).
+# Rendered at container start (envsubst; see 40-config-js.sh, which also writes
+# upstream.conf and realip.conf next to this file).
+#
+# The frontend is the only thing users reach. It serves the static UI AND
+# reverse-proxies /api and /auth to the backend, so the browser only ever talks
+# to this one origin (no cross-origin cookies needed). Under the ALB that is
+# also the rule: the load balancer sends everything here, and this nginx is what
+# forwards /api on to the backend nodes.
 server {
     listen 80;
     server_name _;
     root /usr/share/nginx/html;
     index index.html;
 
+    # The load balancer's health check for this node (it uses HEAD /health).
+    # Static on purpose: it answers "this nginx is up", which is the only thing
+    # a frontend node can be unhealthy about. Making it depend on the backend
+    # would take every frontend out of service whenever the backend blinked.
+    location = /health {
+        access_log off;
+        add_header Content-Type text/plain;
+        return 200 "ok\n";
+    }
+
     # Never cache the runtime config (API base can change per deploy).
     location = /config.js { add_header Cache-Control "no-store"; }
 
-    # Backend API + auth -> the backend service (single-origin proxy).
+    # Backend API + auth -> the backend node(s). cam_backend is generated from
+    # BACKEND_SERVERS (or BACKEND_ORIGIN) in upstream.conf.
     location /api/ {
-        proxy_pass ${BACKEND_ORIGIN};
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_pass http://cam_backend;
+        include /etc/nginx/conf.d/proxy-common.inc;
     }
     location /auth/ {
-        proxy_pass ${BACKEND_ORIGIN};
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_pass http://cam_backend;
+        include /etc/nginx/conf.d/proxy-common.inc;
     }
 
     # Everything else -> the static frontend files.

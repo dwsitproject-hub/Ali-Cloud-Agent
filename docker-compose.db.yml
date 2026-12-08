@@ -16,7 +16,6 @@
 services:
   db:
     image: postgres:16-alpine
-    container_name: cloud-agent-db
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-cloudagent}
@@ -36,6 +35,18 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    networks: [cam]
 
 volumes:
   cloud_agent_pgdata:
+
+# R8. Pinned for the same reason as the app's: a default Docker network here
+# sits inside the VPC's 172.16.0.0/12 and can hide the route the backend nodes
+# arrive on.
+networks:
+  cam:
+    name: ${CAM_NETWORK_NAME:-cam_db_net}
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${CAM_DB_SUBNET:-192.168.244.0/24}
