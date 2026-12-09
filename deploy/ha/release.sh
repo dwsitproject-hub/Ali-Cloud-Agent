@@ -28,9 +28,17 @@ echo "== release ${ROLE} ${REF} on $(hostname) ($(hostname -I | awk '{print $1}'
 # 1. refuse to deploy a half-configured or half-committed server.
 # The file is ".env": a glob of *.env does not match a leading dot, so the
 # first version of this check read nothing and could never refuse.
-hit=$(grep -nE 'FILL_|CHANGE_ME' "${SETTINGS}/.env" 2>/dev/null | head -1 | cut -d= -f1)
+# "|| true": under set -e + pipefail a grep that finds NOTHING - the good case -
+# fails the assignment, and the script died silently on every filled-in server.
+hit=$(grep -nE 'FILL_|CHANGE_ME' "${SETTINGS}/.env" 2>/dev/null | head -1 | cut -d= -f1 || true)
 if [ -n "$hit" ]; then
   echo "refusing: a placeholder is still in ${SETTINGS}/.env (${hit})" >&2; exit 1
+fi
+# IMPORT_INVENTORY: an inventory_copy.py export to load into an EMPTY database
+# before the first start - checked here, before anything on the server changes.
+if [ -n "${IMPORT_INVENTORY:-}" ]; then
+  [ "$ROLE" = "be" ] || { echo "refusing: IMPORT_INVENTORY is for the backend" >&2; exit 1; }
+  [ -s "$IMPORT_INVENTORY" ] || { echo "refusing: no inventory file at $IMPORT_INVENTORY" >&2; exit 1; }
 fi
 if [ -n "$(git status --porcelain)" ]; then
   echo "refusing: the checkout has local changes — commit or stash them" >&2
@@ -59,6 +67,15 @@ if [ "$ROLE" = "be" ]; then
   echo "== migrations"
   $DC run --rm --no-deps -e RUN_MIGRATIONS=false -e RUN_SEED=false \
     --entrypoint python app Backend/scripts/db_upgrade.py
+  # 5b. the inventory, between the migrations and the first start: seed (run by
+  #     the entrypoint) creates the STOCK instances only when the table is
+  #     empty, so loading production's list first is what keeps them out.
+  #     inventory_copy.py refuses a non-empty inventory, which stops the
+  #     release here, before any container is replaced.
+  if [ -n "${IMPORT_INVENTORY:-}" ]; then
+    echo "== inventory from ${IMPORT_INVENTORY}"
+    $DC run --rm --no-deps -T -e RUN_MIGRATIONS=false -e RUN_SEED=false       --entrypoint python app Backend/scripts/inventory_copy.py import < "$IMPORT_INVENTORY"
+  fi
 fi
 
 # 6. recreate and wait for healthy.
