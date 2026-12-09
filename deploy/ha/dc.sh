@@ -22,6 +22,10 @@ SETTINGS="${CAM_SETTINGS:-/opt/cam-pilot}"
 
 [ -d "$SETTINGS" ] || { echo "no settings folder at $SETTINGS" >&2; exit 1; }
 
+# The compose files build from ${CAM_SRC}. Without it, "build: ." would resolve
+# against --project-directory - the settings folder, which has no Dockerfile.
+export CAM_SRC="$REPO"
+
 exec docker compose \
   --project-name "cam-${ROLE}" \
   --project-directory "$SETTINGS" \

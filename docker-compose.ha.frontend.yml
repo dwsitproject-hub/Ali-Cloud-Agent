@@ -18,7 +18,13 @@
 # has to be shared between them.
 services:
   fe:
-    build: ./Frontend
+    # CAM_SRC, not ".": deploy/ha/dc.sh runs compose with --project-directory
+    # set to the SETTINGS folder (so .env and ./secrets come from
+    # /opt/cam-pilot), and compose resolves every relative path in this file
+    # against that folder - "." built from /opt/cam-pilot, which has no
+    # Dockerfile. dc.sh exports CAM_SRC as the checkout; the "." default keeps a
+    # plain `docker compose -f ...` from the repo root working as before.
+    build: ${CAM_SRC:-.}/Frontend
     image: cloud-agent-frontend:latest
     restart: unless-stopped
     environment:

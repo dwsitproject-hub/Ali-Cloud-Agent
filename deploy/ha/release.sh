@@ -26,8 +26,11 @@ cd "$REPO"
 echo "== release ${ROLE} ${REF} on $(hostname) ($(hostname -I | awk '{print $1}'))"
 
 # 1. refuse to deploy a half-configured or half-committed server.
-if grep -q 'FILL_' "${SETTINGS}"/*.env 2>/dev/null; then
-  echo "refusing: a FILL_ placeholder is still in ${SETTINGS}" >&2; exit 1
+# The file is ".env": a glob of *.env does not match a leading dot, so the
+# first version of this check read nothing and could never refuse.
+hit=$(grep -nE 'FILL_|CHANGE_ME' "${SETTINGS}/.env" 2>/dev/null | head -1 | cut -d= -f1)
+if [ -n "$hit" ]; then
+  echo "refusing: a placeholder is still in ${SETTINGS}/.env (${hit})" >&2; exit 1
 fi
 if [ -n "$(git status --porcelain)" ]; then
   echo "refusing: the checkout has local changes — commit or stash them" >&2
