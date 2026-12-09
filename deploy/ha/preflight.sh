@@ -54,8 +54,6 @@ fi
 if [ -d "${SETTINGS}" ]; then
   ok "settings folder" "${SETTINGS}"
   if [ -f "${SETTINGS}/.env" ]; then
-    # shellcheck disable=SC1091
-    set -a; . "${SETTINGS}/.env" 2>/dev/null || true; set +a
     # NB: the file is ".env", and a glob of *.env does not match a leading
     # dot — this check looked at nothing at all until that was noticed.
     hit=$(grep -nE 'FILL_|CHANGE_ME' "${SETTINGS}/.env" 2>/dev/null | head -1 | cut -d= -f1)
@@ -70,6 +68,33 @@ if [ -d "${SETTINGS}" ]; then
 else
   bad "settings folder" "${SETTINGS} does not exist (runbook phase 2, step 4)"
 fi
+
+# Read a key the way docker compose reads .env: KEY=value, the last assignment
+# wins, surrounding quotes are dropped, " #..." after an unquoted value is a
+# comment. NEVER source the file: a compose .env is not shell. In the shipped
+# template "OIDC_SCOPES=openid email profile" runs a command called `email`,
+# and "OIDC_CLIENT_ID=<client_id ...>" is a syntax error that silently
+# abandons every line after it - which is how CAM_SUBNET, DATABASE_HOST and
+# CAM_BIND_IP all read as unset on a file that had them. A ">" in a value
+# would also have made this read-only script write a file, as root.
+envget() {
+  f="${SETTINGS}/.env"; [ -f "$f" ] || return 0
+  v=$(grep -E "^[[:space:]]*$1[[:space:]]*=" "$f" | tail -1 | cut -d= -f2-)
+  v="${v#"${v%%[![:space:]]*}"}"                    # leading blanks
+  dq='"'; sq="'"
+  case "$v" in
+    "$dq"*) v="${v#?}"; v="${v%%"$dq"*}" ;;
+    "$sq"*) v="${v#?}"; v="${v%%"$sq"*}" ;;
+    *)      v="${v%%[[:space:]]#*}"; v="${v%"${v##*[![:space:]]}"}" ;;
+  esac
+  printf '%s' "$v"
+}
+# The command line wins over the file, so any of these can be overridden for
+# one run (DATABASE_HOST=... bash deploy/ha/preflight.sh be).
+for k in BE_HOST_PORT FE_HOST_PORT CAM_SUBNET CAM_FE_SUBNET DATABASE_HOST \
+         DATABASE_PORT REDIS_HOST REDIS_PORT OFFICE_PROBE_IP; do
+  [ -n "${!k:-}" ] || printf -v "$k" '%s' "$(envget "$k")"
+done
 
 # --- 2. docker ---------------------------------------------------------------
 if command -v docker >/dev/null 2>&1; then
