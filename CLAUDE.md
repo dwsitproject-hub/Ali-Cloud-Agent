@@ -423,7 +423,22 @@ and an outbound call is not a gateway route.
 The test/pilot nodes are FE Zone A 172.28.85.50, **BE Zone A 172.28.85.51**,
 FE Zone B 172.28.96.50, BE Zone B 172.28.96.51. `.85.51` is ZONE A despite
 looking like the Zone B pair; binding it as Zone B is how a container ends up
-published on an address the host does not have.
+published on an address the host does not have. The two Zone A boxes are
+CLONES of the Zone B ones (`ECSAPPZoneA-CloneFrom-ECSAPPZoneB`,
+`ECSDBZoneA-CloneFrom-ECSDBZoneB`), so they boot every container and cron job
+the originals had - `deploy/ha/preflight.sh` lists them and they belong to
+their owners, not to us.
+`Docs/DEPLOY-HA-PILOT.md` is the four-server runbook (15 sections, machine
+labelled, the guideline's T1-T11 as go-live checks). It is **local only** -
+excluded in `.git/info/exclude`, never pushed - so a fresh clone does not have it. Ports read off ALB-Local
+on 8 Dec 2026 and chosen free: **FE 8085** (8082 pm, 8083 klip, 8084 jps, 3110
+hub, 3150 aastar and 80 host-nginx are taken), **BE 13301** (13001/13002 pm,
+13101/13102 jps, 15051 klip), **ALB internal listener 13300** (13000 pm, 13100
+jps, 13200 klip). The console shows only what the ALB forwards to, so
+`preflight.sh`'s `ss` check is what actually proves a port free.
+`TRUST_PROXY_HOPS=3` on that path, not 2: ALB :80, the FE nginx and ALB :13300
+all prepend X-Forwarded-For. ALB-Local's :80 idle timeout is 15 s and the
+internal listeners' is 75 s, so the FE's 10 s upstream keepalive clears both.
 
 ## Ideas / backlog
 - Docker container visibility (SSH `docker ps` or Docker API tier).

@@ -47,10 +47,14 @@ services:
       # harmless here; set false once the inventory is established.
       RUN_SEED: ${RUN_SEED:-true}
       # Hops that really prepend X-Forwarded-For, counted for YOUR path.
-      # On the test path it is 2 — the frontend nginx and the ALB's internal
-      # listener (which is set to "X-Forwarded-For: Add"). Production adds the
-      # public ALB, and the WAF if one is in front: count them, do not guess.
-      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-2}
+      # Counted off ALB-Local on 8 Dec 2026, where BOTH listeners are set to
+      # "Add X-Forwarded-For to preserve client IP addresses: Enabled - Add":
+      #   1 ALB-Local :80 (adds the client)        — hostname rule -> FE group
+      #   2 the frontend nginx ($proxy_add_x_forwarded_for)
+      #   3 ALB-Local :13300, the internal listener -> BE group
+      # so the backend sees three entries and must trust three. Count them for
+      # the path you actually build; a WAF or a public ALB in front adds more.
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-3}
       # Below GUNICORN_GRACEFUL_TIMEOUT (30) and below stop_grace_period, or the
       # container is killed mid-drain; above the ALB's ~4 s to notice a node is
       # unready, or draining achieves nothing.
@@ -81,7 +85,7 @@ services:
     ports:
       # This server's OWN address, and the BE port Infra registered for this app.
       # Both nodes' addresses go into the ALB backend server group.
-      - "${CAM_BIND_IP:?set CAM_BIND_IP to this server's own private IP, e.g. 172.28.85.51}:${BE_HOST_PORT:-13011}:5000"
+      - "${CAM_BIND_IP:?set CAM_BIND_IP to this server's own private IP, e.g. 172.28.85.51}:${BE_HOST_PORT:-13301}:5000"
 
 networks:
   cam:

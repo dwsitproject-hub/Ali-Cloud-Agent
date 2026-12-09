@@ -56,8 +56,11 @@ if [ -d "${SETTINGS}" ]; then
   if [ -f "${SETTINGS}/.env" ]; then
     # shellcheck disable=SC1091
     set -a; . "${SETTINGS}/.env" 2>/dev/null || true; set +a
-    if grep -q 'FILL_' "${SETTINGS}"/*.env 2>/dev/null; then
-      bad "settings filled in" "a FILL_ placeholder is still there"
+    # NB: the file is ".env", and a glob of *.env does not match a leading
+    # dot — this check looked at nothing at all until that was noticed.
+    hit=$(grep -nE 'FILL_|CHANGE_ME' "${SETTINGS}/.env" 2>/dev/null | head -1 | cut -d= -f1)
+    if [ -n "${hit}" ]; then
+      bad "settings filled in" "placeholder still there: ${hit}"
     else
       ok "settings filled in"
     fi
@@ -97,7 +100,7 @@ if systemctl is-active --quiet nginx 2>/dev/null; then
 fi
 
 # --- 4. ports free -----------------------------------------------------------
-if [ "$ROLE" = "be" ]; then PORT="${BE_HOST_PORT:-13011}"; else PORT="${FE_HOST_PORT:-8083}"; fi
+if [ "$ROLE" = "be" ]; then PORT="${BE_HOST_PORT:-13301}"; else PORT="${FE_HOST_PORT:-8085}"; fi
 if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${PORT}\$"; then
   bad "port ${PORT}" "already listening — pick another and record it in the register"
 else

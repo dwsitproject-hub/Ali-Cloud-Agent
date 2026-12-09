@@ -76,11 +76,11 @@ fi
 # 7. say what to check before putting the server back in the rotation.
 BIND=$(grep -E '^CAM_BIND_IP=' "${SETTINGS}/.env" 2>/dev/null | cut -d= -f2- || true)
 if [ "$ROLE" = "be" ]; then
-  PORT=$(grep -E '^BE_HOST_PORT=' "${SETTINGS}/.env" 2>/dev/null | cut -d= -f2- || echo 13011)
+  PORT=$(grep -E '^BE_HOST_PORT=' "${SETTINGS}/.env" 2>/dev/null | cut -d= -f2- || echo 13301)
   echo "== check:  curl -s http://${BIND:-<this server>}:${PORT}/health/ready"
   echo "==         python Backend/scripts/ha_check.py   (inside the container)"
 else
-  PORT=$(grep -E '^FE_HOST_PORT=' "${SETTINGS}/.env" 2>/dev/null | cut -d= -f2- || echo 8083)
+  PORT=$(grep -E '^FE_HOST_PORT=' "${SETTINGS}/.env" 2>/dev/null | cut -d= -f2- || echo 8085)
   echo "== check:  curl -s -o /dev/null -w '%{http_code}\n' http://${BIND:-<this server>}:${PORT}/health"
 fi
 echo "== then set this server's weight back to 100 in the ALB server group."

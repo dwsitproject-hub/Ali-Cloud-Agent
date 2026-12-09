@@ -31,9 +31,9 @@ services:
       # on a refused connection, a timeout or a 5xx.
       #
       # Before that listener exists (runbook phase 6, step 1) you may point this
-      # straight at the backends — 172.28.85.51:13011,172.28.96.51:13011 — and
+      # straight at the backends — 172.28.85.51:13301,172.28.96.51:13301 — and
       # switch to the ALB addresses once phase 7 is done.
-      BACKEND_SERVERS: ${BACKEND_SERVERS:?set BACKEND_SERVERS to the ALB internal listener addresses, e.g. 172.28.92.68:13010,172.28.103.207:13010}
+      BACKEND_SERVERS: ${BACKEND_SERVERS:?set BACKEND_SERVERS to the ALB internal listener addresses, e.g. 172.28.92.68:13300,172.28.103.207:13300}
       # Idle upstream connections must be dropped before the ALB drops them
       # (its idle timeout is 75 s). A POST sent down a connection the ALB has
       # already closed is not retried, and lands as an occasional failed save.
@@ -46,7 +46,7 @@ services:
       # This server's OWN address, and the FE port Infra registered for this
       # app. Binding 0.0.0.0 on a shared server is how a copied setting ends up
       # answering for another app.
-      - "${CAM_BIND_IP:?set CAM_BIND_IP to this server's own private IP, e.g. 172.28.85.50}:${FE_HOST_PORT:-8083}:80"
+      - "${CAM_BIND_IP:?set CAM_BIND_IP to this server's own private IP, e.g. 172.28.85.50}:${FE_HOST_PORT:-8085}:80"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/health || exit 1"]
       interval: 10s
