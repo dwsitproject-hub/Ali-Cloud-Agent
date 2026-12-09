@@ -98,21 +98,20 @@ def health_live():
     return jsonify(ok=True)
 
 
-def _diag_key_present() -> bool:
-    """Whether the on-breach diagnostics SSH key is mounted on this node.
+def _diag_key_state() -> str:
+    """diagnostics.key_status()'s state, for readiness: reported, never fatal.
 
-    Reported by readiness, never fatal. Two backend nodes means two copies of
-    this key, and whichever node holds the scan lock is the one that collects
-    evidence — so a node missing it produces alerts with an empty evidence
-    section rather than an error anyone would notice.
+    Two backend nodes means two copies of the key, and whichever node holds the
+    scan lock is the one that collects evidence - so a node that cannot collect
+    produces alerts with an empty evidence section rather than an error anyone
+    would notice. This used to report "ok" for any file in /run/secrets, which
+    is also true on a node where diagnostics was never switched on.
     """
     try:
-        path = getattr(config, "DIAG_SSH_KEY", "") or "/run/secrets"
-        if os.path.isfile(path):
-            return True
-        return os.path.isdir(path) and bool(os.listdir(path))
+        import diagnostics
+        return diagnostics.key_status()[0]
     except Exception:
-        return False
+        return "unknown"
 
 
 def _readiness() -> tuple[dict, int]:
@@ -184,7 +183,7 @@ def _readiness() -> tuple[dict, int]:
     # reported, never fatal: without it the on-breach evidence is empty, which
     # is a degraded alert, not an unservable node.
     checks["files"] = "none (no shared file store)"
-    checks["diag_key"] = "ok" if _diag_key_present() else "missing"
+    checks["diag_key"] = _diag_key_state()
 
     if _draining.is_set():
         checks["draining"] = True

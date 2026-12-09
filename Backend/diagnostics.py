@@ -25,6 +25,7 @@ See Docs/DIAGNOSTICS-SETUP.md for the per-host provisioning steps.
 from __future__ import annotations
 
 import logging
+import os
 
 import config
 
@@ -37,6 +38,51 @@ _ALLOWED_FOCUS = {"cpu", "memory", "disk", "service", "containers", "all"}
 
 def enabled() -> bool:
     return bool(config.DIAG_ENABLED and config.DIAG_SSH_USER and config.DIAG_SSH_KEY)
+
+
+def key_status() -> tuple[str, str]:
+    """What on-breach diagnostics can actually do on THIS node: (state, detail).
+
+    One judgement, read by both /health/ready (``diag_key``) and ha_check.py, so
+    the two cannot disagree. They used to ask only "is there a file in
+    /run/secrets?" - which says yes on a node where the key was copied in but
+    DIAG_ENABLED / DIAG_SSH_USER / DIAG_SSH_KEY were never set, i.e. where
+    nothing is ever collected. The settings are not in the HA env template's
+    history, so that is the state a fresh pilot node lands in.
+
+    States: "ok"; "off" (switched off - a choice, though alerts then carry no
+    evidence); and the broken ones "incomplete", "missing", "unreadable",
+    "not a private key". The container lists use the same SSH identity
+    (containers.enabled() needs DIAG_SSH_USER + DIAG_SSH_KEY, not
+    DIAG_ENABLED), so the detail says what each state costs them too.
+    """
+    user, key = config.DIAG_SSH_USER, config.DIAG_SSH_KEY
+    if not config.DIAG_ENABLED and not (user or key):
+        return ("off", "DIAG_ENABLED=false and no DIAG_SSH_USER/DIAG_SSH_KEY: "
+                       "alerts carry no evidence and container lists stay empty")
+    unset = [n for n, v in (("DIAG_SSH_USER", user), ("DIAG_SSH_KEY", key)) if not v]
+    if unset:
+        return ("incomplete", f"{' and '.join(unset)} not set: nothing is "
+                              "collected over SSH (no evidence, no container lists)")
+    if not os.path.isfile(key):
+        return ("missing", f"{key} does not exist inside the container - the "
+                           "host's settings secrets/ folder is mounted at /run/secrets")
+    try:
+        with open(key, "rb") as fh:
+            head = fh.read(80)
+    except OSError as exc:
+        return ("unreadable", f"{key} cannot be read by this process "
+                              f"({type(exc).__name__})")
+    if b"PRIVATE KEY" not in head:
+        public = head.lstrip().startswith((b"ssh-", b"ecdsa-", b"sk-"))
+        return ("not a private key",
+                f"{key} has no PRIVATE KEY header"
+                + (" - that is the PUBLIC key; the private one goes here"
+                   if public else " - a mangled paste?"))
+    if not config.DIAG_ENABLED:
+        return ("off", f"key {key} is in place (container lists work) but "
+                       "DIAG_ENABLED=false: alerts carry no evidence")
+    return ("ok", f"user {user}, key {key}")
 
 
 def _run_remote(host: str, focus: str, role: str = "", instance_id: str = "") -> str | None:

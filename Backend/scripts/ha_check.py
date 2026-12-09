@@ -262,16 +262,22 @@ def check_redis(config):
         warn("redis", "configured but unreachable; the app degrades to no cache")
 
 
-def check_file_store():
-    path = "/run/secrets"
-    if not os.path.isdir(path):
-        warn("diagnostics key",
-             f"{path} is not mounted — on-breach evidence collection will be "
-             "empty whenever THIS node holds the scan lock")
-    elif not os.listdir(path):
-        warn("diagnostics key", f"{path} is mounted but empty")
+def check_diagnostics():
+    """Whether this node can collect on-breach evidence when it holds the lock.
+
+    Judged by diagnostics.key_status() - the same call /health/ready reports -
+    and NOT by "is /run/secrets non-empty", which passed on a node where the key
+    was copied in but diagnostics was never switched on. Off is a WARN (a
+    choice); switched on but unable to work is a FAIL.
+    """
+    import diagnostics
+    state, detail = diagnostics.key_status()
+    if state == "ok":
+        ok("diagnostics key", detail)
+    elif state == "off":
+        warn("diagnostics key", detail)
     else:
-        ok("diagnostics key", f"{path} is mounted and non-empty")
+        fail("diagnostics key", f"{state}: {detail}")
 
 
 def main() -> int:
@@ -289,7 +295,7 @@ def main() -> int:
     check_drain(config)
     check_proxy(config)
     check_redis(config)
-    check_file_store()
+    check_diagnostics()
 
     width = max(len(name) for _, name, _ in _results)
     failed = 0
