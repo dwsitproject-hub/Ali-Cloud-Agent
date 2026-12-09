@@ -269,6 +269,129 @@ def test_status_is_not_cached_by_default(client):
     assert "cached" not in client.get("/api/status").get_json()
 
 
+# --- a dead Redis must cost one timeout per window, not one per call ---------
+# Measured on BE Zone A, 9 Dec 2026: the Redis instance answered Zone B and
+# dropped Zone A's packets (not on its whitelist), so every connect from A waited
+# out the full timeout. With the status cache on, each dashboard poll A served
+# paid that twice, and /health/ready never noticed.
+
+class _FakeRedis:
+    """Stands in for redis.Redis. `state["up"]` decides whether it answers."""
+
+    def __init__(self, state):
+        self.state = state
+
+    def _check(self, exc_type):
+        if not self.state["up"]:
+            raise exc_type("Timeout connecting to server")
+
+    def ping(self):
+        from redis import exceptions
+        self._check(exceptions.ConnectionError)
+        return True
+
+    def get(self, key):
+        from redis import exceptions
+        self.state["gets"] += 1
+        self._check(exceptions.TimeoutError)
+        if key == "wrongtype":
+            raise exceptions.ResponseError("WRONGTYPE Operation against a key")
+        return self.state["store"].get(key)
+
+    def set(self, key, value, ex=None):
+        from redis import exceptions
+        self._check(exceptions.ConnectionError)
+        self.state["store"][key] = value
+
+
+@pytest.fixture
+def fake_redis(monkeypatch):
+    """A cache module with no client, no back-off, a clock the test moves, and
+    redis.Redis.from_url replaced by a counter."""
+    redis = pytest.importorskip("redis")
+    import cache
+    state = {"up": False, "connects": 0, "gets": 0, "store": {}, "t": 1000.0}
+
+    def from_url(url, **kwargs):
+        state["connects"] += 1
+        return _FakeRedis(state)
+
+    monkeypatch.setattr(redis.Redis, "from_url", staticmethod(from_url))
+    monkeypatch.setattr(config, "REDIS_URL", "redis://redis.invalid:6379/0")
+    monkeypatch.setattr(cache, "_client", None)
+    monkeypatch.setattr(cache, "_retry_at", 0.0, raising=False)
+    monkeypatch.setattr(cache, "_unavailable_logged", False)
+    monkeypatch.setattr(cache, "_now", lambda: state["t"], raising=False)
+    return cache, state
+
+
+def test_an_unreachable_redis_is_tried_once_per_window(fake_redis):
+    cache, state = fake_redis
+    for _ in range(5):
+        assert cache.get_json("cam:status") is None
+        assert cache.set_json("cam:status", {"a": 1}, 5) is False
+    assert state["connects"] == 1, "a dead Redis was dialled on every call"
+
+    state["t"] += cache.RETRY_AFTER_SECONDS - 1
+    cache.get_json("cam:status")
+    assert state["connects"] == 1
+
+    state["t"] += 2
+    cache.get_json("cam:status")
+    assert state["connects"] == 2, "never retried after the window"
+
+
+def test_redis_coming_back_is_noticed_after_the_window(fake_redis):
+    cache, state = fake_redis
+    assert cache.get_json("k") is None
+    state["up"] = True
+    assert cache.get_json("k") is None  # still inside the window: no dial
+    assert state["connects"] == 1
+
+    state["t"] += cache.RETRY_AFTER_SECONDS + 1
+    assert cache.set_json("k", {"a": 1}, 5) is True
+    assert cache.get_json("k") == {"a": 1}
+    assert state["connects"] == 2
+    assert cache._unavailable_logged is False  # the next outage gets logged
+
+
+def test_an_outage_after_connecting_backs_off_too(fake_redis):
+    cache, state = fake_redis
+    state["up"] = True
+    assert cache.set_json("k", {"a": 1}, 5) is True
+    assert state["connects"] == 1
+
+    state["up"] = False  # Redis goes away under a live client
+    assert cache.get_json("k") is None
+    gets_at_failure = state["gets"]
+    for _ in range(5):
+        assert cache.get_json("k") is None
+    assert state["gets"] == gets_at_failure, "kept sending commands to a dead Redis"
+    assert state["connects"] == 1
+
+
+def test_a_bad_key_is_not_mistaken_for_an_outage(fake_redis):
+    cache, state = fake_redis
+    state["up"] = True
+    assert cache.set_json("good", {"a": 1}, 5) is True
+    assert cache.get_json("wrongtype") is None
+    assert cache._client is not None, "one bad key took Redis away for everyone"
+    assert cache.get_json("good") == {"a": 1}
+    assert state["connects"] == 1
+
+
+def test_status_cache_on_an_unreachable_redis_stays_fast(fake_redis, client,
+                                                         monkeypatch):
+    """The Zone A case end to end: cache switched on, Redis unreachable."""
+    cache, state = fake_redis
+    monkeypatch.setattr(config, "STATUS_CACHE_SECONDS", 5)
+    for _ in range(3):
+        r = client.get("/api/status")
+        assert r.status_code == 200
+        assert "cached" not in r.get_json()
+    assert state["connects"] == 1
+
+
 # --- configuration guards ----------------------------------------------------
 
 def test_redis_lock_without_a_url_is_a_startup_error(monkeypatch):

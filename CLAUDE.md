@@ -376,6 +376,14 @@ are not duplicated onto every metric row and every history entry.
   `REDIS_URL` unset, unreachable or empty, and the tests assert it. There is no
   server-side session to move — Flask signs the session into a cookie, so both
   nodes already serve the same user as long as `SECRET_KEY` matches.
+  It must also fail FAST: after a connect failure (or a command failing for
+  want of a connection) `cache.client()` answers None without touching the
+  network for `RETRY_AFTER_SECONDS` (30). The first version re-dialled on
+  every call; BE Zone A was missing from the Redis whitelist, its packets were
+  dropped, and with the status cache on every poll it served would have waited
+  out two 2 s connect timeouts while `/health/ready` (which never touches
+  Redis) kept it in the ALB. Keep PING-before-publish, and keep a key error
+  (`WRONGTYPE`) from counting as an outage.
 - Keep the scheduler to ONE process per node (single APScheduler) unless
   `SCAN_LEADER_LOCK=true`; `deploy/app-entrypoint.sh` refuses to start more than
   one gunicorn worker without it. State is in Postgres, but each worker would

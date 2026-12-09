@@ -16,20 +16,68 @@ treat Redis as a cache only").
 
 Everything in this module fails soft: a Redis outage degrades the app to exactly
 today's behaviour, and is logged once rather than on every call.
+
+It also fails FAST. A Redis whose packets are dropped (a node missing from the
+instance whitelist) costs a full connect timeout per attempt, and the first
+version retried on every call: with the status cache on, every dashboard poll
+that node answered waited ~4 s for a read and a write that could not succeed,
+while /health/ready - which never touches Redis - kept the ALB sending it
+traffic. After any connect failure, or a command failing for want of a
+connection, this module answers "no Redis" without touching the network for
+RETRY_AFTER_SECONDS, then tries once more. Redis coming back is noticed on
+the first call after that window.
 """
 from __future__ import annotations
 
 import json
 import logging
 import threading
+import time
 
 import config
 
 log = logging.getLogger("cache")
 
+# How long to answer "no Redis" after a failure before trying the network again.
+# Long enough to keep a dead Redis off the request path, short enough that a
+# recovered one is back within a dashboard refresh or two.
+RETRY_AFTER_SECONDS = 30.0
+
 _client = None
 _client_lock = threading.Lock()
 _unavailable_logged = False
+_retry_at = 0.0  # time.monotonic() before which no connect is attempted
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+def _mark_unavailable(exc: BaseException) -> None:
+    """Drop the client and stay off the network for RETRY_AFTER_SECONDS."""
+    global _client, _retry_at, _unavailable_logged
+    _client = None
+    _retry_at = _now() + RETRY_AFTER_SECONDS
+    if not _unavailable_logged:
+        log.warning("redis unavailable (%s: %s); continuing without it, "
+                    "retrying every %ds", type(exc).__name__, exc,
+                    int(RETRY_AFTER_SECONDS))
+        _unavailable_logged = True
+
+
+def _is_outage(exc: BaseException) -> bool:
+    """A failure that means Redis cannot be reached, as opposed to one about
+    this particular key (WRONGTYPE, bad data), which says nothing about the
+    next call. redis-py's ConnectionError/TimeoutError are NOT the builtin
+    ones, so they are matched by their own classes."""
+    if isinstance(exc, OSError):
+        return True
+    try:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+    except ImportError:
+        return False
+    return isinstance(exc, (RedisConnectionError, RedisTimeoutError))
 
 
 def enabled() -> bool:
@@ -40,18 +88,23 @@ def enabled() -> bool:
 def client():
     """The shared Redis client, or None when unconfigured/unavailable.
 
-    Built once, lazily. A failure to build is logged once and then returns None
-    forever for this process — retrying a dead Redis on every request would put
-    its connect timeout on the critical path of every page load.
+    Built lazily and kept. After a failure it returns None without touching the
+    network until RETRY_AFTER_SECONDS have passed (see the module docstring):
+    retrying a dead Redis on every call put its connect timeout on the critical
+    path of every page load.
     """
-    global _client, _unavailable_logged
+    global _client, _unavailable_logged, _retry_at
     if not enabled():
         return None
     if _client is not None:
         return _client
+    if _now() < _retry_at:
+        return None
     with _client_lock:
         if _client is not None:
             return _client
+        if _now() < _retry_at:
+            return None
         try:
             import redis  # imported lazily: the package is optional
         except ImportError:
@@ -59,6 +112,7 @@ def client():
                 log.warning("REDIS_URL is set but the redis package is not "
                             "installed; continuing without Redis")
                 _unavailable_logged = True
+            _retry_at = float("inf")  # it will not appear while we run
             return None
         try:
             kwargs = {
@@ -70,15 +124,19 @@ def client():
             }
             if config.REDIS_PASSWORD:
                 kwargs["password"] = config.REDIS_PASSWORD
-            _client = redis.Redis.from_url(config.REDIS_URL, **kwargs)
-            _client.ping()
-            log.info("redis connected (%s)", _redacted(config.REDIS_URL))
+            candidate = redis.Redis.from_url(config.REDIS_URL, **kwargs)
+            candidate.ping()
         except Exception as exc:
-            _client = None
-            if not _unavailable_logged:
-                log.warning("redis unavailable (%s: %s); continuing without it",
-                            type(exc).__name__, exc)
-                _unavailable_logged = True
+            # Published only once it has answered a PING, so no other thread
+            # can pick up a client that has never worked.
+            _mark_unavailable(exc)
+            return None
+        _client = candidate
+        if _unavailable_logged:
+            log.info("redis reachable again (%s)", _redacted(config.REDIS_URL))
+            _unavailable_logged = False  # so the NEXT outage is logged too
+        else:
+            log.info("redis connected (%s)", _redacted(config.REDIS_URL))
         return _client
 
 
@@ -97,8 +155,10 @@ def get_json(key: str):
         return None
     try:
         raw = c.get(key)
-    except Exception:
+    except Exception as exc:
         log.debug("redis GET failed for %s", key, exc_info=True)
+        if _is_outage(exc):
+            _mark_unavailable(exc)
         return None
     if raw is None:
         return None
@@ -120,8 +180,10 @@ def set_json(key: str, value, ttl_seconds: int) -> bool:
     try:
         c.set(key, json.dumps(value, default=str), ex=ttl_seconds)
         return True
-    except Exception:
+    except Exception as exc:
         log.debug("redis SET failed for %s", key, exc_info=True)
+        if _is_outage(exc):
+            _mark_unavailable(exc)
         return False
 
 
@@ -131,8 +193,10 @@ def delete(key: str) -> None:
         return
     try:
         c.delete(key)
-    except Exception:
+    except Exception as exc:
         log.debug("redis DEL failed for %s", key, exc_info=True)
+        if _is_outage(exc):
+            _mark_unavailable(exc)
 
 
 def status() -> dict:
@@ -146,5 +210,7 @@ def status() -> dict:
         c.ping()
         return {"configured": True, "connected": True}
     except Exception as exc:
+        if _is_outage(exc):
+            _mark_unavailable(exc)
         return {"configured": True, "connected": False,
                 "error": type(exc).__name__}
