@@ -626,9 +626,15 @@ def build_service_checks(instances: list) -> list:
             port = svc.get("port")
             if svc["name"] == "SSH":
                 port = ssh_port_for_instance(inst)
-            host_header = svc.get("host_header") or None
-            if host_header:
-                host_header = http_host_for_instance(inst, host_header)
+            # Only checks that declare a "host_header" are vhost-aware (the FE
+            # HTTP probe). The instance override applies even when the ROLE
+            # default is empty: PROBE_FE_HTTP_HOST= (probe by IP) used to switch
+            # the overrides off too, so the HA pilot probed Frontend Staging by
+            # IP and reported nginx's default-vhost 404 while production, with
+            # the same override, reported it up.
+            host_header = None
+            if "host_header" in svc:
+                host_header = http_host_for_instance(inst, svc["host_header"] or "") or None
             checks.append({
                 "key": f"{inst['id']}_{svc['name'].lower().replace(' ', '_')}",
                 "group": inst.get("group", "Ungrouped"),

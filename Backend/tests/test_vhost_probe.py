@@ -149,6 +149,36 @@ def test_overrides_reach_the_built_checks(monkeypatch):
     assert built["HTTP"]["host_header"] == "test-cloud-monitoring.kpndomain.com"
 
 
+def test_override_applies_when_the_role_probes_by_ip(monkeypatch):
+    """PROBE_FE_HTTP_HOST= (empty: probe by IP) must not switch overrides off.
+
+    The HA pilot's .env had it empty from the template, so Frontend Staging was
+    probed by IP and reported a 404 every cycle, while production - same
+    override, no PROBE_FE_HTTP_HOST line - reported it up.
+    """
+    monkeypatch.setattr(config, "PROBE_HTTP_HOST_OVERRIDES",
+                        {FE_STAGING: "test-cloud-monitoring.kpndomain.com"})
+    role_checks = {r: [dict(c, host_header="") if "host_header" in c else c
+                       for c in checks]
+                   for r, checks in config.SERVICE_CHECKS_BY_ROLE.items()}
+    monkeypatch.setattr(config, "SERVICE_CHECKS_BY_ROLE", role_checks)
+    built = {(c["instance_id"], c["name"]): c for c in config.build_service_checks([
+        {"id": FE_STAGING, "name": "Frontend Staging", "role": "frontend",
+         "host": "172.28.92.56", "group": "Staging"},
+        {"id": FE_PROD, "name": "Frontend Production", "role": "frontend",
+         "host": "172.28.80.50", "group": "Production"}])}
+    assert built[(FE_STAGING, "HTTP")]["host_header"] == "test-cloud-monitoring.kpndomain.com"
+    assert built[(FE_PROD, "HTTP")]["host_header"] is None, "no override: still by IP"
+
+
+def test_checks_without_a_vhost_never_get_a_host_header(monkeypatch):
+    monkeypatch.setattr(config, "PROBE_HTTP_HOST_OVERRIDES", {"i-be": "x.example.com"})
+    for c in config.build_service_checks([
+            {"id": "i-be", "name": "BE", "role": "backend", "host": "10.0.0.1",
+             "group": "G"}]):
+        assert c["host_header"] is None, c["name"]
+
+
 def test_instances_without_an_override_keep_role_defaults(monkeypatch):
     monkeypatch.setattr(config, "PROBE_SSH_PORT_OVERRIDES", {FE_STAGING: "22"})
     built = {c["name"]: c for c in config.build_service_checks([
