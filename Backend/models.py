@@ -51,6 +51,16 @@ class User(UserMixin, db.Model):
     email = db.Column(db.String(255), nullable=False, index=True)
     created_at = db.Column(db.DateTime(timezone=True), default=_utcnow, nullable=False)
     last_login_at = db.Column(db.DateTime(timezone=True))
+    # Local sign-in (auth/local.py), beside the Hub. NULL for a Hub user: the
+    # Hub owns their credentials, and a row without a hash cannot sign in with
+    # a password at all. Local users are keyed "local:<username>", so they can
+    # never collide with a Hub subject id.
+    password_hash = db.Column(db.String(255))
+    # Lockout lives on the row, not in process memory, so both HA nodes count
+    # the same failures - a per-node counter would give an attacker one
+    # allowance per node behind the load balancer.
+    failed_logins = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    locked_until = db.Column(db.DateTime(timezone=True))
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<User {self.email}>"

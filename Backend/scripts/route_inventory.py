@@ -51,11 +51,12 @@ CALLERS = {
     "auth.dev_login": ("browser (non-production only)", False),
     "auth.oidc_login": ("browser", False),
     "auth.oidc_callback": ("DWS Hub redirect", False),
+    "auth.password_login": ("browser (login page form)", False),
 }
 
 PUBLIC = {"main.health", "main.ready", "main.health_live", "main.health_ready",
           "auth.login", "auth.logout", "auth.info", "auth.dev_login",
-          "auth.oidc_login", "auth.oidc_callback"}
+          "auth.oidc_login", "auth.oidc_callback", "auth.password_login"}
 
 
 def routes():

@@ -282,6 +282,14 @@ OIDC_SCOPES = os.getenv("OIDC_SCOPES", "openid email profile").strip()
 DEV_LOGIN_ENABLED = _b("DEV_LOGIN_ENABLED", MOCK_MODE)
 DEV_LOGIN_EMAIL = os.getenv("DEV_LOGIN_EMAIL", "dev@localhost").strip()
 
+# Username + password sign-in beside the Hub (auth/local.py). Off by default:
+# accounts are created on the server with `flask local-user set-password`, so
+# turning it on with no accounts shows a form nobody can use, nothing more.
+LOCAL_LOGIN_ENABLED = _b("LOCAL_LOGIN_ENABLED", False)
+LOCAL_LOGIN_MAX_FAILURES = _int("LOCAL_LOGIN_MAX_FAILURES", 5)
+LOCAL_LOGIN_LOCK_MINUTES = _int("LOCAL_LOGIN_LOCK_MINUTES", 15)
+LOCAL_PASSWORD_MIN_LENGTH = _int("LOCAL_PASSWORD_MIN_LENGTH", 12)
+
 
 def oidc_configured() -> bool:
     return bool(OIDC_DISCOVERY_URL and OIDC_CLIENT_ID and OIDC_REDIRECT_URI)
@@ -787,10 +795,11 @@ def validate_startup() -> tuple[list, list]:
         errors.append(
             "An alert email transport is required when MOCK_MODE=false: set the "
             "SMTP_* vars (SMTP_HOST/SMTP_USER/…) or DM_ACCOUNT_NAME (DirectMail sender)")
-    if not oidc_configured() and not DEV_LOGIN_ENABLED:
+    if not oidc_configured() and not DEV_LOGIN_ENABLED and not LOCAL_LOGIN_ENABLED:
         errors.append(
             "OIDC_DISCOVERY_URL / OIDC_CLIENT_ID / OIDC_REDIRECT_URI (DWS Hub SSO) "
-            "are required when DEV_LOGIN_ENABLED=false — no one could sign in otherwise")
+            "are required when DEV_LOGIN_ENABLED and LOCAL_LOGIN_ENABLED are both "
+            "false — no one could sign in otherwise")
 
     if DEV_LOGIN_ENABLED:
         warnings.append(

@@ -33,11 +33,21 @@
       <div class="block">
         <span class="eyebrow">Protected dashboard</span>
         <h2>Sign in</h2>
-        <p style="color:var(--txt-2)">Use your DWS Hub account. You come straight back here once the Hub confirms who you are.</p>
+        <p style="color:var(--txt-2)" id="lede">Use your DWS Hub account. You come straight back here once the Hub confirms who you are.</p>
       </div>
 
       <a class="btn primary block" id="hubBtn" href="#" style="min-height:52px;font-size:15px" hidden>Sign in with DWS Hub
         <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"></path></svg></a>
+
+      <form id="pwForm" style="display:flex;flex-direction:column;gap:14px" hidden novalidate>
+        <div class="divider" id="pwDivider" hidden>or with a username</div>
+        <div class="field"><label for="pwUser">Username</label>
+          <input class="input" id="pwUser" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required></div>
+        <div class="field"><label for="pwPass">Password</label>
+          <input class="input" id="pwPass" name="password" type="password" autocomplete="current-password" required></div>
+        <p id="pwError" role="alert" style="color:var(--hot);font-size:13px;margin:0" hidden></p>
+        <button class="btn block" id="pwBtn" type="submit" style="min-height:48px">Sign in</button>
+      </form>
 
       <div id="devWrap" style="display:flex;flex-direction:column;gap:14px" hidden>
         <div class="divider">Local development</div>
@@ -64,15 +74,50 @@ function apiState(cls, text) {
 }
 
 // Show whichever sign-in options the backend has enabled.
+const lede = document.getElementById('lede');
 fetch(API + '/auth/info', { credentials: 'include' })
   .then(r => { if (!r.ok) throw new Error('status ' + r.status); return r.json(); })
   .then(info => {
     document.getElementById('hubBtn').hidden = !info.oidc_enabled;
     document.getElementById('devWrap').hidden = !info.dev_login_enabled;
-    if (info.oidc_enabled || info.dev_login_enabled) apiState('ok', 'monitoring API reachable');
+    const pw = !!info.password_login_enabled;
+    document.getElementById('pwForm').hidden = !pw;
+    document.getElementById('pwDivider').hidden = !(pw && info.oidc_enabled);
+    if (pw && info.oidc_enabled) lede.textContent = 'Use your DWS Hub account, or the username and password you were given.';
+    else if (pw) lede.textContent = 'Use the username and password you were given.';
+    if (info.oidc_enabled || info.dev_login_enabled || pw) apiState('ok', 'monitoring API reachable');
     else apiState('bad', 'no sign-in method is enabled on the backend');
   })
   .catch(() => apiState('bad', 'cannot reach the monitoring API'));
+
+// Username + password: a JSON POST (the backend refuses anything else, which is
+// what keeps a cross-site form from signing someone in). On success the session
+// cookie is set and the dashboard loads.
+const pwForm = document.getElementById('pwForm'), pwErr = document.getElementById('pwError');
+const pwBtn = document.getElementById('pwBtn');
+pwForm.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const username = document.getElementById('pwUser').value.trim();
+  const password = document.getElementById('pwPass').value;
+  pwErr.hidden = true;
+  if (!username || !password) { pwErr.textContent = 'Enter your username and password.'; pwErr.hidden = false; return; }
+  pwBtn.disabled = true; pwBtn.textContent = 'Signing in…';
+  try {
+    const r = await fetch(API + '/auth/password-login', {
+      method: 'POST', credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    if (r.ok) { location.href = './'; return; }
+    let msg = 'Sign-in failed (' + r.status + ').';
+    try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (e) { /* keep the generic message */ }
+    pwErr.textContent = msg; pwErr.hidden = false;
+    document.getElementById('pwPass').value = '';
+  } catch (e) {
+    pwErr.textContent = 'Cannot reach the monitoring API.'; pwErr.hidden = false;
+  }
+  pwBtn.disabled = false; pwBtn.textContent = 'Sign in';
+});
 
 // Theme: same stored choice as the rest of the app (set before paint in <head>).
 const ICON = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"></circle><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"></path></svg>';

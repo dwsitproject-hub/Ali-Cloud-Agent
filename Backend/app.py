@@ -47,7 +47,7 @@ _PUBLIC_ENDPOINTS = {
     # handlers as /api/health and /api/ready; the ALB is specified against these.
     "main.health_live", "main.health_ready",
     "auth.login", "auth.info", "auth.dev_login", "auth.logout",
-    "auth.oidc_login", "auth.oidc_callback",
+    "auth.oidc_login", "auth.oidc_callback", "auth.password_login",
 }
 
 # --- Graceful stop -----------------------------------------------------------
@@ -370,6 +370,11 @@ def create_app() -> Flask:
         return _unauthorized()
 
     from auth.sso import auth_bp, init_oauth
+    from auth import local as local_auth   # adds /auth/password-login to auth_bp
+    local_auth.register_cli(app)
+    # Exempt from the token check: the token needs a session, and this route is
+    # what creates one. It requires a JSON body instead (see auth/local.py).
+    csrf.exempt(local_auth.password_login)
     from instances_api import instances_bp
     from history_api import history_bp
     from containers_api import containers_api_bp

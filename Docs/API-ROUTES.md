@@ -66,5 +66,6 @@ Two things follow that are worth saying out loud:
 | `/auth/logout` | GET | public | browser | no |
 | `/auth/oidc/callback` | GET | public | DWS Hub redirect | no |
 | `/auth/oidc/login` | GET | public | browser | no |
+| `/auth/password-login` | POST | public | browser (login page form) | no |
 | `/health/live` | GET | public | ALB backend server group | no |
 | `/health/ready` | GET | public | ALB backend server group | no |

@@ -10,6 +10,8 @@ The DWS Hub is an OAuth2/OIDC provider and this app is a **public client**
   GET /auth/login         -> send unauthenticated visitors to the frontend login page
   GET /auth/info          -> public: which sign-in options are available
   GET/POST /auth/dev-login-> local bypass (gated by DEV_LOGIN_ENABLED)
+  POST /auth/password-login -> username + password (auth/local.py,
+                             gated by LOCAL_LOGIN_ENABLED)
   GET /auth/logout
 
 Authlib handles discovery (``server_metadata_url``), the PKCE code_verifier/
@@ -90,6 +92,7 @@ def info():
     return jsonify(
         oidc_enabled=config.oidc_configured(),
         dev_login_enabled=config.DEV_LOGIN_ENABLED,
+        password_login_enabled=config.LOCAL_LOGIN_ENABLED,
     )
 
 

@@ -58,6 +58,13 @@ dashboard shows everything grouped by environment. Access is gated by SSO
   public client)**: `/auth/oidc/login` + `/auth/oidc/callback`; plus
   `/auth/dev-login`, `/auth/info` (public), `/auth/login`+`/auth/logout` (redirect
   to `FRONTEND_URL`). `init_oauth(app)` registers the client.
+- `Backend/auth/local.py` - **username + password sign-in** beside the Hub
+  (`LOCAL_LOGIN_ENABLED`, off by default): `POST /auth/password-login` (JSON
+  only - that, not a token, is its CSRF guard, since the token needs the session
+  this route creates). scrypt hashes on `users.password_hash`; local accounts are
+  `local:<username>` so they never meet a Hub subject. Lockout is counted on the
+  row (`failed_logins`/`locked_until`) so both HA nodes share it. Accounts are
+  made on the server only: `flask local-user set-password|list|disable|unlock`.
 - `Backend/cloudspec.py` - provider-reported **specs** (vCPU/RAM/disk/type/status)
   via ECS `DescribeInstances`+`DescribeDisks` and RDS `DescribeDBInstanceAttribute`;
   cached on the Instance row, refreshed every `SPECS_REFRESH_HOURS`. Gives each
@@ -140,6 +147,7 @@ GET `/api/metrics/history` (`?instance_id=&hours=` or
 `gaps` list of windows where no scan ran) | GET/POST `/api/instances`, GET `/api/instances/meta`,
 PATCH/DELETE `/api/instances/<id>` | GET `/auth/oidc/login` +
 `/auth/oidc/callback` (OIDC), GET `/auth/info` (public), `/auth/dev-login`,
+POST `/auth/password-login` (public; `LOCAL_LOGIN_ENABLED`),
 `/auth/login` (→ FE login), `/auth/logout`.
 All routes require login except `/api/health`, `/api/ready`, and `/auth/*`.
 `/api/*` returns 401 JSON when anonymous. Login/SSO redirect to `FRONTEND_URL`.
