@@ -39,7 +39,11 @@ services:
     # Dockerfile. dc.sh exports CAM_SRC as the checkout; the "." default keeps a
     # plain `docker compose -f ...` from the repo root working as before.
     build: ${CAM_SRC:-.}
-    image: cloud-agent-monitoring:latest
+    # Not cloud-agent-*:latest: docker-compose.app.yml / .fe.yml (the
+    # single-node deployment) use those tags, and an HA build on a server that
+    # also runs one moved the tag under it - its next `compose up` would then
+    # recreate it from the HA image. Found on FE Zone B, which runs cloud-agent-fe.
+    image: cam-ha-backend:latest
     restart: unless-stopped
     env_file:
       - .env

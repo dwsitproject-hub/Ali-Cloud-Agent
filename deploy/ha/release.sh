@@ -51,7 +51,8 @@ git checkout --detach "$REF"
 echo "== commit $(git rev-parse --short HEAD) — $(git log -1 --format=%s)"
 
 # 3. keep the running image for rollback.
-IMAGE=$([ "$ROLE" = "be" ] && echo cloud-agent-monitoring:latest || echo cloud-agent-frontend:latest)
+# Own names, never the single-node cloud-agent-*:latest (see the compose files).
+IMAGE=$([ "$ROLE" = "be" ] && echo cam-ha-backend:latest || echo cam-ha-frontend:latest)
 if docker image inspect "$IMAGE" >/dev/null 2>&1; then
   docker tag "$IMAGE" "${IMAGE%:*}:prev"
   echo "== kept $(docker image inspect --format '{{.Id}}' "$IMAGE" | cut -c8-19) as ${IMAGE%:*}:prev"
